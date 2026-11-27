@@ -9,7 +9,7 @@ decoder.c
 decoder.wasm
 bpf_decoder.c
 bpf_decoder.o
-ae_final_metrics.log
+/ae_final_metrics.log
 
 # Bootstrapped third-party dependencies
 wasmtime-c-api/
