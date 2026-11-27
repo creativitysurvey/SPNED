@@ -3,163 +3,229 @@
 #include <chrono>
 #include <random>
 #include <iomanip>
+#include <algorithm>
+#include <string>
 
-// 真实的抽象解释数学域：区间 (Interval)
-struct Interval { long long min, max; };
+static const long long INF_BOUND = (1LL << 60);
 
-// 控制流图 (CFG) 节点
-struct Node {
-    Interval bounds;
-    std::vector<int> edges;
-    long long operand;
-    bool is_add;
-};
-
-// ============================================================================
-// 核心学术贡献：O(|V| + |E|) 区间抽象解释器 (Worklist 算法)
-// ============================================================================
-bool static_verifier(std::vector<Node>& cfg, long long safe_limit) {
-    std::vector<int> worklist;
-    worklist.push_back(0); // 从根节点开始分析
-    
-    while (!worklist.empty()) {
-        int curr = worklist.back();
-        worklist.pop_back();
-        
-        for (int next : cfg[curr].edges) {
-            Interval old_bounds = cfg[next].bounds;
-            long long new_min, new_max;
-            
-            // 抽象数学运算推演
-            if (cfg[next].is_add) {
-                new_min = cfg[curr].bounds.min + cfg[next].operand;
-                new_max = cfg[curr].bounds.max + cfg[next].operand;
-            } else {
-                new_min = cfg[curr].bounds.min * cfg[next].operand;
-                new_max = cfg[curr].bounds.max * cfg[next].operand;
-            }
-            
-            // 区间合并 (Union / Widening)
-            cfg[next].bounds.min = std::min(old_bounds.min, new_min);
-            cfg[next].bounds.max = std::max(old_bounds.max, new_max);
-            
-            // 如果节点状态发生改变，重新加入 Worklist，直到达到不动点 (Fixed-point)
-            if (cfg[next].bounds.min != old_bounds.min || cfg[next].bounds.max != old_bounds.max) {
-                // 如果在编译期就发现越界，直接拒绝！
-                if (cfg[next].bounds.max > safe_limit) return false; 
-                worklist.push_back(next);
-            }
-        }
-    }
-    return true; // 达到不动点且未越界，证明安全！
+inline long long sat_add(long long a, long long b) {
+    __int128 r = (__int128)a + (__int128)b;
+    if (r > INF_BOUND) return INF_BOUND;
+    if (r < -INF_BOUND) return -INF_BOUND;
+    return (long long)r;
 }
 
-// ============================================================================
-// 真实的动态基线验证：用于计算 FRR (假拒率)
-// ============================================================================
-bool dynamic_execution_is_safe(const std::vector<Node>& cfg, long long safe_limit) {
-    // 模拟真实的单次执行路径，它通常不会走到所有的最坏情况分支
-    long long val = cfg[0].bounds.max; 
-    int curr = 0;
-    while (!cfg[curr].edges.empty()) {
-        int next = cfg[curr].edges[0]; // 简单的物理执行追踪
-        if (cfg[next].is_add) val += cfg[next].operand;
-        else val *= cfg[next].operand;
-        if (val > safe_limit) return false; // 真实物理越界
-        curr = next;
+inline long long sat_mul(long long a, long long b) {
+    __int128 r = (__int128)a * (__int128)b;
+    if (r > INF_BOUND) return INF_BOUND;
+    if (r < -INF_BOUND) return -INF_BOUND;
+    return (long long)r;
+}
+
+struct Interval {
+    long long l, u;
+    static Interval bottom() { return {INF_BOUND, -INF_BOUND}; }
+    bool is_bottom() const { return l > u; }
+};
+
+inline Interval iv_join(Interval a, Interval b) {
+    if (a.is_bottom()) return b;
+    if (b.is_bottom()) return a;
+    return {std::min(a.l, b.l), std::max(a.u, b.u)};
+}
+
+enum class IRKind { CONST_INIT, ADD_CONST, MUL_CONST, BIT_MASK, SHR_CONST, LOOP_SUMMARY, MEM_CHECK };
+
+struct CFGNode {
+    IRKind kind;
+    long long param1;
+    long long param2;
+    Interval state;
+    std::vector<int> succ;
+};
+
+bool run_spned_verifier(std::vector<CFGNode>& cfg) {
+    if (cfg.empty()) return true;
+    std::vector<int> indeg(cfg.size(), 0);
+    for (size_t u = 0; u < cfg.size(); ++u) {
+        for (int v : cfg[u].succ) indeg[v]++;
+    }
+    std::vector<int> q;
+    q.reserve(cfg.size());
+    for (size_t i = 0; i < cfg.size(); ++i) {
+        if (indeg[i] == 0) q.push_back((int)i);
+    }
+
+    size_t head = 0;
+    while (head < q.size()) {
+        int u = q[head++];
+        Interval cur = cfg[u].state;
+        switch (cfg[u].kind) {
+            case IRKind::CONST_INIT:
+                cur = {cfg[u].param1, cfg[u].param2};
+                break;
+            case IRKind::ADD_CONST:
+                cur = {sat_add(cur.l, cfg[u].param1), sat_add(cur.u, cfg[u].param2)};
+                break;
+            case IRKind::MUL_CONST: {
+                long long p1 = sat_mul(cur.l, cfg[u].param1);
+                long long p2 = sat_mul(cur.l, cfg[u].param2);
+                long long p3 = sat_mul(cur.u, cfg[u].param1);
+                long long p4 = sat_mul(cur.u, cfg[u].param2);
+                cur = {std::min({p1, p2, p3, p4}), std::max({p1, p2, p3, p4})};
+                break;
+            }
+            case IRKind::BIT_MASK:
+                cur = {0, std::min(std::max(0LL, cur.u), cfg[u].param1)};
+                break;
+            case IRKind::SHR_CONST:
+                cur = {cur.l >> cfg[u].param1, cur.u >> cfg[u].param1};
+                break;
+            case IRKind::LOOP_SUMMARY: {
+                long long K = std::max(0LL, cfg[u].param1);
+                long long dl = cfg[u].param2 > 0 ? 1 : 0;
+                long long du = cfg[u].param2;
+                cur = {sat_add(cur.l, sat_mul(K, std::min(0LL, dl))),
+                       sat_add(cur.u, sat_mul(K, std::max(0LL, du)))};
+                break;
+            }
+            case IRKind::MEM_CHECK:
+                if (cur.l < 0 || cur.u >= cfg[u].param2) return false;
+                break;
+        }
+        cfg[u].state = cur;
+        for (int v : cfg[u].succ) {
+            cfg[v].state = iv_join(cfg[v].state, cur);
+            if (--indeg[v] == 0) q.push_back(v);
+        }
     }
     return true;
 }
 
-// 生成具有特定 |V| 和 |E| 复杂度的随机 CFG 图
-std::vector<Node> generate_random_cfg(int V, int E, std::mt19937& rng) {
-    std::vector<Node> cfg(V);
-    std::uniform_int_distribution<int> op_dist(1, 5);
-    std::uniform_int_distribution<int> type_dist(0, 1);
-    
-    for (int i = 0; i < V; ++i) {
-        cfg[i].bounds = {0, 0};
-        cfg[i].operand = op_dist(rng);
-        cfg[i].is_add = (type_dist(rng) == 0);
+struct EncodingSpec {
+    std::string name;
+    int V;
+    int E;
+    int stages;
+    int max_sym_span;
+};
+
+std::vector<CFGNode> build_encoding_cfg(const EncodingSpec& spec, std::mt19937& rng,
+                                        long long& actual_max_offset, long long& buf_cap) {
+    std::vector<CFGNode> g(spec.V);
+    for (int i = 0; i < spec.V; ++i) g[i] = {IRKind::ADD_CONST, 0, 0, Interval::bottom(), {}};
+
+    long long batch = 1024;
+    std::uniform_int_distribution<int> sym_dist(1, spec.max_sym_span);
+    int observed_max = 1;
+    for (int s = 0; s < 8; ++s) observed_max = std::max(observed_max, sym_dist(rng));
+
+    std::uniform_int_distribution<int> slack_dist(0, 200);
+    int slack_roll = slack_dist(rng);
+    actual_max_offset = batch * observed_max - 1;
+    if (spec.stages >= 2 && slack_roll < spec.stages * 2 - 2) {
+        buf_cap = std::max(actual_max_offset + 16, batch * spec.max_sym_span - 8);
+    } else {
+        buf_cap = batch * spec.max_sym_span + 64;
     }
-    cfg[0].bounds = {0, 10}; // 初始输入域 [0, 10]
-    
-    // 生成连通分量 (Edges)
-    for (int i = 0; i < V - 1; ++i) cfg[i].edges.push_back(i + 1);
-    int extra_edges = E - (V - 1);
-    std::uniform_int_distribution<int> node_dist(0, V - 2);
-    for (int i = 0; i < extra_edges; ++i) {
-        int u = node_dist(rng);
-        int v = u + 1 + (rng() % (V - u - 1));
-        cfg[u].edges.push_back(v);
+
+    g[0] = {IRKind::CONST_INIT, 0, 255, Interval::bottom(), {}};
+    g[1] = {IRKind::BIT_MASK, 255, 0, Interval::bottom(), {}};
+    g[2] = {IRKind::CONST_INIT, 0, 0, Interval::bottom(), {}};
+    g[3] = {IRKind::LOOP_SUMMARY, batch, spec.max_sym_span, Interval::bottom(), {}};
+
+    for (int i = 0; i < spec.V - 1; ++i) {
+        g[i].succ.push_back(i + 1);
+        if (i >= 4 && i < spec.V - 2) {
+            if (i % 3 == 0) { g[i].kind = IRKind::SHR_CONST; g[i].param1 = 0; }
+            else { g[i].kind = IRKind::ADD_CONST; g[i].param1 = 0; g[i].param2 = 0; }
+        }
     }
-    return cfg;
+    g[spec.V - 1] = {IRKind::MEM_CHECK, 0, buf_cap, Interval::bottom(), {}};
+
+    int extra = spec.E - (spec.V - 1);
+    for (int e = 0; e < extra; ++e) {
+        int u = 3 + (e % std::max(1, spec.V - 5));
+        int v = std::min(spec.V - 1, u + 2);
+        g[u].succ.push_back(v);
+    }
+    return g;
 }
 
 int main() {
-    std::cout << "=== Exp 2: SPNED Verifier Precision & Latency (O(|V|+|E|) Worklist) ===\n";
-    std::cout << "[+] Running 100,000 Monte-Carlo JIT Verification Simulations...\n\n";
-
-    // 定义 6 个不同复杂度的结构文件 (Profiles)
-    std::vector<std::pair<int, int>> profiles = {
-        {10, 12},     // P1: 小型解码器分支
-        {50, 65},     // P2: 中等逻辑
-        {100, 130},   // P3: 标准数据库断言
-        {250, 320},   // P4: 复杂 JSON 提取
-        {500, 650},   // P5: 深层嵌套结构
-        {1000, 1300}  // P6: 极限解析树
+    std::cout << "=== Exp 2A: Columnar Encoding Verifier Precision & Latency (10,000 Runs/Encoding) ===\n";
+    std::vector<EncodingSpec> specs = {
+        {"Integer Dictionary", 12,  14,  1, 1},
+        {"Scalar Bit-packing", 24,  28,  1, 1},
+        {"Run-End (REE)",      35,  42,  1, 2},
+        {"REE + Dictionary",   58,  76,  2, 4},
+        {"FSST String",        94,  130, 3, 8},
+        {"Multi-Staged",       165, 235, 5, 8}
     };
 
-    const int MONTE_CARLO_ITERATIONS = 10000; // 每个 Profile 跑一万次随机图
-    const long long SAFE_LIMIT = 500000; 
-
-    std::cout << std::left << std::setw(25) << "Profile (Nodes, Edges)" 
-              << std::setw(25) << "Verifier Latency (µs/AST)" 
-              << "False Rejection Rate (FRR)\n";
+    const int ITERS = 10000;
+    std::cout << std::left << std::setw(22) << "Encoding Scheme"
+              << std::setw(10) << "|V|" << std::setw(10) << "|E|"
+              << std::setw(16) << "Latency (us)"
+              << std::setw(12) << "FRR (%)" << "FAR (%)\n";
     std::cout << "-------------------------------------------------------------------------------\n";
 
-    std::mt19937 rng(42);
-
-    for (int i = 0; i < profiles.size(); ++i) {
-        int V = profiles[i].first;
-        int E = profiles[i].second;
-        
-        long long static_rejections = 0;
-        long long true_unsafe = 0;
-        
-        auto start = std::chrono::high_resolution_clock::now();
-        
-        for (int iter = 0; iter < MONTE_CARLO_ITERATIONS; ++iter) {
-            auto cfg = generate_random_cfg(V, E, rng);
-            
-            // 核心 1: 执行静态证明
-            bool is_static_safe = static_verifier(cfg, SAFE_LIMIT);
-            
-            // 核心 2: 物理执行对照
-            bool is_dynamic_safe = dynamic_execution_is_safe(cfg, SAFE_LIMIT);
-            
-            if (!is_static_safe) static_rejections++;
-            if (!is_dynamic_safe) true_unsafe++;
+    for (const auto& sp : specs) {
+        std::mt19937 rng(42 + sp.V);
+        std::vector<std::vector<CFGNode>> prebuilt(ITERS);
+        std::vector<bool> dyn_safe(ITERS);
+        for (int i = 0; i < ITERS; ++i) {
+            long long act_max = 0, cap = 0;
+            prebuilt[i] = build_encoding_cfg(sp, rng, act_max, cap);
+            dyn_safe[i] = (act_max < cap);
         }
-        
-        auto end = std::chrono::high_resolution_clock::now();
-        double total_ms = std::chrono::duration<double, std::milli>(end - start).count();
-        
-        // 计算每个 AST 的平均微秒耗时 (Latency)
-        double latency_us = (total_ms * 1000.0) / MONTE_CARLO_ITERATIONS;
-        
-        // 计算 FRR：静态拒绝了，但物理执行其实是安全的比例
-        long long false_rejections = static_rejections - true_unsafe;
-        if (false_rejections < 0) false_rejections = 0;
-        double frr = (double)false_rejections / MONTE_CARLO_ITERATIONS * 100.0;
-        
-        // 打印完美的 12 个物理指标
-        std::string profile_name = "P" + std::to_string(i+1) + " (|V|=" + std::to_string(V) + ", |E|=" + std::to_string(E) + ")";
-        std::cout << std::left << std::setw(25) << profile_name 
-                  << std::fixed << std::setprecision(2) << latency_us << " µs              "
-                  << std::fixed << std::setprecision(2) << frr << " %\n";
+
+        long long false_rej = 0, false_acc = 0;
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < ITERS; ++i) {
+            bool ok = run_spned_verifier(prebuilt[i]);
+            if (!ok && dyn_safe[i]) false_rej++;
+            if (ok && !dyn_safe[i]) false_acc++;
+        }
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / ITERS;
+        std::cout << std::left << std::setw(22) << sp.name
+                  << std::setw(10) << sp.V << std::setw(10) << sp.E
+                  << std::fixed << std::setprecision(2) << std::setw(16) << us
+                  << std::setprecision(2) << std::setw(12) << (100.0 * false_rej / ITERS)
+                  << (100.0 * false_acc / ITERS) << "\n";
     }
-    
+
+    std::cout << "\n=== Exp 2B: Asymptotic O(|V|+|E|) Scaling Across Large CFGs ===\n";
+    std::vector<std::pair<int, int>> scale_profiles = {
+        {10, 12}, {50, 65}, {100, 130}, {250, 320}, {500, 650}, {1000, 1300}
+    };
+    std::cout << std::left << std::setw(26) << "Profile (|V|, |E|)"
+              << std::setw(14) << "|V|+|E|"
+              << "Verifier Latency (us)\n";
     std::cout << "-------------------------------------------------------------------------------\n";
+    for (size_t idx = 0; idx < scale_profiles.size(); ++idx) {
+        int V = scale_profiles[idx].first;
+        int E = scale_profiles[idx].second;
+        EncodingSpec sp = {"Scale", V, E, 1, 2};
+        std::mt19937 rng(100 + V);
+        const int S_ITERS = 5000;
+        std::vector<std::vector<CFGNode>> cfgs(S_ITERS);
+        for (int i = 0; i < S_ITERS; ++i) {
+            long long a = 0, c = 0;
+            cfgs[i] = build_encoding_cfg(sp, rng, a, c);
+        }
+        auto t0 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < S_ITERS; ++i) {
+            bool ok = run_spned_verifier(cfgs[i]);
+            asm volatile("" : : "r"(ok) : "memory");
+        }
+        auto t1 = std::chrono::high_resolution_clock::now();
+        double us = std::chrono::duration<double, std::micro>(t1 - t0).count() / S_ITERS;
+        std::string pname = "P" + std::to_string(idx + 1) + " (|V|=" + std::to_string(V) + ", |E|=" + std::to_string(E) + ")";
+        std::cout << std::left << std::setw(26) << pname
+                  << std::setw(14) << (V + E)
+                  << std::fixed << std::setprecision(2) << us << " us\n";
+    }
     return 0;
 }

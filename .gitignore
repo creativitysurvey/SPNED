@@ -1,19 +1,26 @@
-# Ignore compiled executables and binaries
+# Compiled binaries and intermediate artifacts
 *_bin
-exp3_dynamic_probe
-spned_real_ast_parser
-exp4_bin
-spned_unified_engine
-measure_exp1_kernel_real
 *.o
 *.out
+*.elf
+*.raw
+*.bin
+decoder.c
 decoder.wasm
+bpf_decoder.c
 bpf_decoder.o
+ae_final_metrics.log
+
+# Bootstrapped third-party dependencies
 wasmtime-c-api/
 ubpf/
-*.bin
-*.synctex.gz
-manuscripts/
-*.pdf
-*.tex
-*.bib
+
+# LaTeX build intermediates
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.fls
+paper/*.fdb_latexmk
+paper/*.synctex.gz
