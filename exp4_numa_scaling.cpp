@@ -62,6 +62,10 @@ public:
     DecodeFunc get_func() const { return (DecodeFunc)code; }
 };
 
+__attribute__((noinline)) static void native_worker_fn(int* __restrict arr, size_t n) {
+    for (size_t i = 0; i < n; ++i) arr[i] = (arr[i] + 10) * 2;
+}
+
 static void pin_thread(int id) {
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
@@ -81,7 +85,7 @@ struct WasmThreadState {
 };
 
 int main() {
-    std::cout << "=== Exp 4: True Parallel NUMA First-Touch Scalability (100M Tuples = 400MB Array / 800MB R+W) ===\n";
+    std::cout << "=== Exp 4 (VLDBJ): NUMA First-Touch Scalability + Native C++ + STREAM Calibration (100M Tuples / 400MB) ===\n";
     const size_t TUPLE_COUNT = 100000000ULL;
     const size_t TOTAL_BYTES = TUPLE_COUNT * sizeof(int);
     const int TRIALS = 5;
@@ -94,16 +98,19 @@ int main() {
     wasmtime_module_t* module = nullptr;
     wasmtime_module_new(engine, (uint8_t*)wasm_bytes.data, wasm_bytes.size, &module);
 
-    std::vector<int> thread_counts = {1, 4, 8, 16, 32, 64};
-    std::cout << "--------------------------------------------------------------------------------------------------------\n";
+    std::vector<int> thread_counts = {1, 4, 8, 16, 20, 32, 40, 64};
+    std::cout << "------------------------------------------------------------------------------------------------------------\n";
     std::cout << std::left << std::setw(9) << "Threads"
-              << std::setw(44) << "SPNED-AVX2 (MT/s | Ingest GB/s | DRAM R+W GB/s)"
-              << "Wasmtime SFI (MT/s | Ingest GB/s)\n";
-    std::cout << "--------------------------------------------------------------------------------------------------------\n";
+              << std::setw(18) << "STREAM R+W(GB/s)"
+              << std::setw(26) << "Native C++ (MT/s | R+W)"
+              << std::setw(28) << "SPNED-AVX2 (MT/s | R+W)"
+              << "Wasmtime SFI (MT/s | Ing)\n";
+    std::cout << "------------------------------------------------------------------------------------------------------------\n";
 
     for (int nt : thread_counts) {
         size_t chunk = TUPLE_COUNT / nt;
         int* raw = (int*)mmap(nullptr, TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        int* dst = (int*)mmap(nullptr, TOTAL_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 
         {
             std::vector<std::thread> init_workers;
@@ -112,80 +119,130 @@ int main() {
                 size_t len = (i == nt - 1) ? (TUPLE_COUNT - off) : chunk;
                 init_workers.emplace_back([=]() {
                     pin_thread(i);
-                    int* p = raw + off;
-                    for (size_t k = 0; k < len; ++k) p[k] = 5;
+                    for (size_t k = 0; k < len; ++k) { raw[off + k] = 5; dst[off + k] = 0; }
                 });
             }
             for (auto& t : init_workers) t.join();
         }
 
-        std::vector<double> sp_mts, wa_mts;
-        for (int r = 0; r < TRIALS; ++r) {
-            std::vector<std::thread> workers;
-            auto s = std::chrono::high_resolution_clock::now();
-            for (int i = 0; i < nt; ++i) {
-                size_t off = i * chunk;
-                size_t len = (i == nt - 1) ? (TUPLE_COUNT - off) : chunk;
-                workers.emplace_back([=, &jit]() {
-                    pin_thread(i);
-                    jit.get_func()(raw + off, len);
-                });
+        double stream_gb = 0.0;
+        {
+            std::vector<double> gbs;
+            for (int r = 0; r < TRIALS; ++r) {
+                std::vector<std::thread> workers;
+                auto s = std::chrono::high_resolution_clock::now();
+                for (int i = 0; i < nt; ++i) {
+                    size_t off = i * chunk;
+                    size_t len = (i == nt - 1) ? (TUPLE_COUNT - off) : chunk;
+                    workers.emplace_back([=]() { pin_thread(i); std::memcpy(dst + off, raw + off, len * sizeof(int)); });
+                }
+                for (auto& t : workers) t.join();
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s).count();
+                gbs.push_back((2.0 * TOTAL_BYTES) / (ms * 1e6));
             }
-            for (auto& t : workers) t.join();
-            double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s).count();
-            sp_mts.push_back(TUPLE_COUNT / ms / 1000.0);
+            stream_gb = std::accumulate(gbs.begin(), gbs.end(), 0.0) / gbs.size();
+        }
+
+        double nat_mt = 0.0;
+        {
+            std::vector<double> mts;
+            for (int r = 0; r < TRIALS; ++r) {
+                std::vector<std::thread> workers;
+                auto s = std::chrono::high_resolution_clock::now();
+                for (int i = 0; i < nt; ++i) {
+                    size_t off = i * chunk;
+                    size_t len = (i == nt - 1) ? (TUPLE_COUNT - off) : chunk;
+                    workers.emplace_back([=]() { pin_thread(i); native_worker_fn(raw + off, len); });
+                }
+                for (auto& t : workers) t.join();
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s).count();
+                mts.push_back(TUPLE_COUNT / ms / 1000.0);
+            }
+            nat_mt = std::accumulate(mts.begin(), mts.end(), 0.0) / mts.size();
+        }
+
+        double sp_mt = 0.0;
+        {
+            std::vector<double> mts;
+            for (int r = 0; r < TRIALS; ++r) {
+                std::vector<std::thread> workers;
+                auto s = std::chrono::high_resolution_clock::now();
+                for (int i = 0; i < nt; ++i) {
+                    size_t off = i * chunk;
+                    size_t len = (i == nt - 1) ? (TUPLE_COUNT - off) : chunk;
+                    workers.emplace_back([=, &jit]() { pin_thread(i); jit.get_func()(raw + off, len); });
+                }
+                for (auto& t : workers) t.join();
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s).count();
+                mts.push_back(TUPLE_COUNT / ms / 1000.0);
+            }
+            sp_mt = std::accumulate(mts.begin(), mts.end(), 0.0) / mts.size();
         }
 
         std::vector<WasmThreadState> wstates(nt);
-        for (int i = 0; i < nt; ++i) {
-            size_t off = i * chunk;
-            size_t len = (i == nt - 1) ? (TUPLE_COUNT - off) : chunk;
-            wstates[i].store = wasmtime_store_new(engine, nullptr, nullptr);
-            wstates[i].ctx = wasmtime_store_context(wstates[i].store);
-            wasmtime_instance_new(wstates[i].ctx, module, nullptr, 0, &wstates[i].instance, nullptr);
-            wasmtime_extern_t run_ext, mem_ext;
-            wasmtime_instance_export_get(wstates[i].ctx, &wstates[i].instance, "run", 3, &run_ext);
-            wasmtime_instance_export_get(wstates[i].ctx, &wstates[i].instance, "mem", 3, &mem_ext);
-            wstates[i].func = run_ext.of.func;
-            wstates[i].memory = wasmtime_memory_data(wstates[i].ctx, &mem_ext.of.memory);
-            wstates[i].host_chunk = raw + off;
-            wstates[i].size = len;
-        }
-
-        for (int r = 0; r < TRIALS; ++r) {
-            std::vector<std::thread> workers;
-            auto s = std::chrono::high_resolution_clock::now();
+        {
+            std::vector<std::thread> init_w;
             for (int i = 0; i < nt; ++i) {
-                workers.emplace_back([=, &wstates]() {
+                size_t off = i * chunk;
+                size_t len = (i == nt - 1) ? (TUPLE_COUNT - off) : chunk;
+                init_w.emplace_back([=, &wstates]() {
                     pin_thread(i);
-                    WasmThreadState* st = &wstates[i];
-                    std::memcpy(st->memory, st->host_chunk, st->size * 4);
-                    wasmtime_val_t args[1], results[1];
-                    args[0].kind = WASMTIME_I32; args[0].of.i32 = (int32_t)st->size;
-                    wasmtime_func_call(st->ctx, &st->func, args, 1, results, 0, nullptr);
-                    std::memcpy(st->host_chunk, st->memory, st->size * 4);
+                    wstates[i].store = wasmtime_store_new(engine, nullptr, nullptr);
+                    wstates[i].ctx = wasmtime_store_context(wstates[i].store);
+                    wasmtime_instance_new(wstates[i].ctx, module, nullptr, 0, &wstates[i].instance, nullptr);
+                    wasmtime_extern_t run_ext, mem_ext;
+                    wasmtime_instance_export_get(wstates[i].ctx, &wstates[i].instance, "run", 3, &run_ext);
+                    wasmtime_instance_export_get(wstates[i].ctx, &wstates[i].instance, "mem", 3, &mem_ext);
+                    wstates[i].func = run_ext.of.func;
+                    wstates[i].memory = wasmtime_memory_data(wstates[i].ctx, &mem_ext.of.memory);
+                    wstates[i].host_chunk = raw + off;
+                    wstates[i].size = len;
+                    std::memset(wstates[i].memory, 0, len * 4);
                 });
             }
-            for (auto& t : workers) t.join();
-            double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s).count();
-            wa_mts.push_back(TUPLE_COUNT / ms / 1000.0);
+            for (auto& t : init_w) t.join();
+        }
+
+        double wa_mt = 0.0;
+        {
+            std::vector<double> mts;
+            for (int r = 0; r < TRIALS; ++r) {
+                std::vector<std::thread> workers;
+                auto s = std::chrono::high_resolution_clock::now();
+                for (int i = 0; i < nt; ++i) {
+                    workers.emplace_back([=, &wstates]() {
+                        pin_thread(i);
+                        WasmThreadState* st = &wstates[i];
+                        std::memcpy(st->memory, st->host_chunk, st->size * 4);
+                        wasmtime_val_t args[1], results[1];
+                        args[0].kind = WASMTIME_I32; args[0].of.i32 = (int32_t)st->size;
+                        wasmtime_func_call(st->ctx, &st->func, args, 1, results, 0, nullptr);
+                        std::memcpy(st->host_chunk, st->memory, st->size * 4);
+                    });
+                }
+                for (auto& t : workers) t.join();
+                double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s).count();
+                mts.push_back(TUPLE_COUNT / ms / 1000.0);
+            }
+            wa_mt = std::accumulate(mts.begin(), mts.end(), 0.0) / mts.size();
         }
 
         for (int i = 0; i < nt; ++i) wasmtime_store_delete(wstates[i].store);
         munmap(raw, TOTAL_BYTES);
+        munmap(dst, TOTAL_BYTES);
 
-        double sp_m = std::accumulate(sp_mts.begin(), sp_mts.end(), 0.0) / TRIALS;
-        double wa_m = std::accumulate(wa_mts.begin(), wa_mts.end(), 0.0) / TRIALS;
-        double sp_ing_gb = sp_m * 4.0 / 1000.0;
-        double sp_rw_gb  = sp_m * 8.0 / 1000.0;
-        double wa_ing_gb = wa_m * 4.0 / 1000.0;
+        char nat_buf[64], sp_buf[64], wa_buf[64];
+        snprintf(nat_buf, sizeof(nat_buf), "%7.1f | %6.2f GB/s", nat_mt, nat_mt * 8.0 / 1000.0);
+        snprintf(sp_buf,  sizeof(sp_buf),  "%7.1f | %6.2f GB/s", sp_mt,  sp_mt  * 8.0 / 1000.0);
+        snprintf(wa_buf,  sizeof(wa_buf),  "%7.1f | %5.2f GB/s", wa_mt,  wa_mt  * 4.0 / 1000.0);
 
-        char sp_buf[80], wa_buf[80];
-        snprintf(sp_buf, sizeof(sp_buf), "%7.1f MT/s | %5.2f GB/s | %6.2f GB/s", sp_m, sp_ing_gb, sp_rw_gb);
-        snprintf(wa_buf, sizeof(wa_buf), "%7.1f MT/s | %5.2f GB/s", wa_m, wa_ing_gb);
-        std::cout << std::left << std::setw(9) << nt << std::setw(44) << sp_buf << wa_buf << "\n";
+        std::cout << std::left << std::setw(9) << nt
+                  << std::fixed << std::setprecision(2) << std::setw(18) << stream_gb
+                  << std::setw(26) << nat_buf
+                  << std::setw(28) << sp_buf
+                  << wa_buf << "\n";
     }
-    std::cout << "--------------------------------------------------------------------------------------------------------\n";
+    std::cout << "------------------------------------------------------------------------------------------------------------\n";
 
     wasm_byte_vec_delete(&wasm_bytes);
     wasmtime_module_delete(module);

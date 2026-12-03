@@ -1,0 +1,104 @@
+========================================================
+ SPNED VLDB Journal Extended Evaluation Suite
+========================================================
+CPU(s):                                  80
+On-line CPU(s) list:                     0-79
+Model name:                              Intel(R) Xeon(R) Silver 4316 CPU @ 2.30GHz
+Core(s) per socket:                      20
+Socket(s):                               2
+L1d cache:                               1.9 MiB (40 instances)
+L2 cache:                                50 MiB (40 instances)
+L3 cache:                                60 MiB (2 instances)
+NUMA node(s):                            2
+NUMA node0 CPU(s):                       0-19,40-59
+NUMA node1 CPU(s):                       20-39,60-79
+Linux 5.15.0-198-generic
+g++ (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0
+
+>>> [0] Cross-compiling Wasm-Scalar and Wasm-SIMD128 Decoder Modules...
+
+>>> [1] Compiling & Executing Real Columnar Decoders + Red-Team Suite...
+=== VLDBJ Security Red-Team Adversarial Suite ===
+  [PASS] A1: Signed Bitmask Bypass ([-1,5] & 0xFF vs cap=16)    -> Verifier=REJECT
+  [PASS] A2: Safe Bitmask Dictionary ([0,5] & 0xFF vs cap=16)   -> Verifier=ACCEPT
+  [PASS] A3: Absorbing +INF Arithmetic Wrap-Around Attempt      -> Verifier=REJECT
+  [PASS] A4: Negative Index Underflow ([-4, 100] vs cap=1024)   -> Verifier=REJECT
+  [PASS] A5: FSST Unaligned 8B Store Missing Tail Slack         -> Verifier=REJECT
+  [PASS] A6: FSST Valid 8B Store With Exact Tail Slack (+8B)    -> Verifier=ACCEPT
+  Result: 6/6 adversarial & boundary cases verified (FAR = 0.00%).
+
+=== VLDBJ Real Columnar Decoders Benchmark (5 Trials, Bit-Exact Verified) ===
+Decoder               Native-AVX2   SPNED-JIT     Wasm-SIMD(Full)  AnyBlox(NoCpOut)  Wasm-Scalar(Full)
+----------------------------------------------------------------------------------------------------
+FOR+BitPack (MT/s)    1679.2        2191.0        1187.7           1618.9            814.5
+Dictionary (MT/s)     637.8         630.8         738.9            1115.3            726.1
+REE Expand (MT/s)     1807.8        1261.9        866.1            1258.7            688.7
+FSST String (MB/s)    3193.9        4595.3        1756.1           2283.7            1885.5
+----------------------------------------------------------------------------------------------------
+
+>>> [2] Compiling & Executing End-to-End Multi-Column Query (TPC-H Q6) + Cold-Start JIT...
+=== VLDBJ End-to-End Vectorized Analytical Query (TPC-H Q6-Style, 10M Rows, 4096-Tuple Morsels) ===
+[+] Cold-Start JIT Compile (3 decoders: emit + mmap + mprotect + munmap): 37.26 us (12.42 us/decoder)
+
+Execution Engine                  Time (ms)   Scan (MT/s)   Slowdown vs Native
+--------------------------------------------------------------------------
+Native C++ (-O3 -mavx2)           19.48       513.3         1.00x
+SPNED-AVX2 (Verified Zero-Copy)   25.93       385.7         1.33x
+Wasm-SIMD128 (AnyBlox View)       23.19       431.1         1.19x
+Wasm-SIMD128 (Full Copy)          27.92       358.1         1.43x
+Wasm-Scalar (Full Copy)           33.32       300.1         1.71x
+--------------------------------------------------------------------------
+[+] Exact Q6 Revenue Checksum = 85382522515
+
+>>> [3] Compiling & Executing Upgraded Exp 3 (Global Warmup + 16KB Morsel Breakdown)...
+=== Exp 3 (VLDBJ): Boundary Crossing, Batch Amortization & FFI Breakdown ===
+Tuples    Bytes       SPNED(ns)       Wasm-Full(ns)     Wasm-NoCpOut(ns)  SPNED(ns/t)     Wasm-Full(ns/t)
+--------------------------------------------------------------------------------------------------------
+0         0           3.34            85.46             83.58             3.341           85.456
+1         4           4.36            90.13             85.39             4.358           90.130
+16        64          5.24            110.05            103.24            0.327           6.878
+64        256         9.16            180.55            168.27            0.143           2.821
+256       1024        30.07           466.57            444.51            0.117           1.823
+1024      4096        101.27          1508.98           1469.88           0.099           1.474
+4096      16384       463.96          5990.57           5747.52           0.113           1.463
+16384     65536       1858.06         26404.02          24027.36          0.113           1.612
+65536     262144      8103.72         103769.66         94924.23          0.124           1.583
+--------------------------------------------------------------------------------------------------------
+
+[Wasmtime 16KB Morsel Breakdown]: Empty-FFI=57.4 ns | Copy-In=189.7 ns | Wasm-Exec=3634.3 ns | Copy-Out=85.8 ns
+
+>>> [4] Compiling & Executing Upgraded Exp 4 (STREAM + Native + 20/40/64-Core NUMA)...
+=== Exp 4 (VLDBJ): NUMA First-Touch Scalability + Native C++ + STREAM Calibration (100M Tuples / 400MB) ===
+------------------------------------------------------------------------------------------------------------
+Threads  STREAM R+W(GB/s)  Native C++ (MT/s | R+W)   SPNED-AVX2 (MT/s | R+W)     Wasmtime SFI (MT/s | Ing)
+------------------------------------------------------------------------------------------------------------
+1        21.50              2903.1 |  23.22 GB/s      2867.5 |  22.94 GB/s         486.9 |  1.95 GB/s
+4        56.73              7213.2 |  57.71 GB/s      7117.2 |  56.94 GB/s        1692.3 |  6.77 GB/s
+8        63.08              8066.2 |  64.53 GB/s      7952.7 |  63.62 GB/s        2400.5 |  9.60 GB/s
+16       66.60              8434.5 |  67.48 GB/s      8386.7 |  67.09 GB/s        2716.8 | 10.87 GB/s
+20       65.69              8508.1 |  68.06 GB/s      8414.6 |  67.32 GB/s        2775.9 | 11.10 GB/s
+32       104.83            14058.2 | 112.47 GB/s     13860.7 | 110.89 GB/s        4464.3 | 17.86 GB/s
+40       103.36            13633.2 | 109.07 GB/s     14288.3 | 114.31 GB/s        5071.5 | 20.29 GB/s
+64       104.04            13408.2 | 107.27 GB/s     12641.6 | 101.13 GB/s        4391.2 | 17.56 GB/s
+------------------------------------------------------------------------------------------------------------
+
+>>> [5] Optional Hardware Micro-Architectural Profiling (perf stat)...
+Error:
+Access to performance monitoring and observability operations is limited.
+Consider adjusting /proc/sys/kernel/perf_event_paranoid setting to open
+access to performance monitoring and observability operations for processes
+without CAP_PERFMON, CAP_SYS_PTRACE or CAP_SYS_ADMIN Linux capability.
+More information can be found at 'Perf events and tool security' document:
+https://www.kernel.org/doc/html/latest/admin-guide/perf-security.html
+perf_event_paranoid setting is 4:
+  -1: Allow use of (almost) all events by all users
+      Ignore mlock limit after perf_event_mlock_kb without CAP_IPC_LOCK
+>= 0: Disallow raw and ftrace function tracepoint access
+>= 1: Disallow CPU event access
+>= 2: Disallow kernel profiling
+To make the adjusted perf_event_paranoid setting permanent preserve it
+in /etc/sysctl.conf (e.g. kernel.perf_event_paranoid = <setting>)
+
+========================================================
+ VLDBJ EXTENDED BENCHMARK SUITE COMPLETE
+========================================================

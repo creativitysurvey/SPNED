@@ -1,0 +1,18 @@
+=== VLDBJ Security Red-Team Adversarial Suite ===
+  [PASS] A1: Signed Bitmask Bypass ([-1,5] & 0xFF vs cap=16)    -> Verifier=REJECT
+  [PASS] A2: Safe Bitmask Dictionary ([0,5] & 0xFF vs cap=16)   -> Verifier=ACCEPT
+  [PASS] A3: Absorbing +INF Arithmetic Wrap-Around Attempt      -> Verifier=REJECT
+  [PASS] A4: Negative Index Underflow ([-4, 100] vs cap=1024)   -> Verifier=REJECT
+  [PASS] A5: FSST Unaligned 8B Store Missing Tail Slack         -> Verifier=REJECT
+  [PASS] A6: FSST Valid 8B Store With Exact Tail Slack (+8B)    -> Verifier=ACCEPT
+  Result: 6/6 adversarial & boundary cases verified (FAR = 0.00%).
+
+=== VLDBJ Real Columnar Decoders Benchmark (5 Trials, Bit-Exact Verified) ===
+Decoder               Native-AVX2   SPNED-JIT     Wasm-SIMD(Full)  AnyBlox(NoCpOut)  Wasm-Scalar(Full)
+----------------------------------------------------------------------------------------------------
+FOR+BitPack (MT/s)    2725.7        3003.1        1510.0           2373.5            1195.0
+Dict-HWGather (GDS)   926.2         938.1         0.0              0.0               0.0
+Dict-SWGather (MT/s)  2244.3        2620.0        1115.2           1611.1            1099.5
+REE Expand (MT/s)     2578.4        2266.0        1208.0           1775.6            1049.2
+FSST String (MB/s)    6437.2        6798.6        2929.6           3427.9            2907.7
+----------------------------------------------------------------------------------------------------

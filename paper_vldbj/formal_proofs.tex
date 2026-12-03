@@ -1,0 +1,51 @@
+\subsection{Formal Semantics and Soundness Guarantees}
+\label{sec:formal_soundness}
+
+\paragraph{Big-Step Operational Semantics.}
+A concrete runtime configuration is a pair $(\rho, \mu)$ where $\rho : \text{Var} \to \mathbb{Z}_{64}$ maps scalar registers to 64-bit signed integers and $\mu$ maps each buffer identifier $\mathcal{B} \in \{\mathcal{B}_{\text{in}}, \mathcal{B}_{\text{out}}, \mathcal{B}_{\text{dict}}\}$ to a finite byte-addressed array of capacity $|\mathcal{B}| \in \mathbb{N}$. Let $\mathbf{err}$ denote an out-of-bounds memory fault. Expression evaluation $\langle e, \rho, \mu \rangle \Downarrow v \in \mathbb{Z}_{64} \cup \{\mathbf{err}\}$ yields $\mathbf{err}$ whenever $\mathcal{B}[e_{\text{idx}}]$ evaluates $e_{\text{idx}}$ to $k \notin [0, |\mathcal{B}|-1]$. Statement execution $\langle S, \rho, \mu \rangle \Downarrow (\rho', \mu') \cup \{\mathbf{err}\}$ propagates $\mathbf{err}$ strictly and evaluates $\mathbf{for}\; i \in [e_s, e_e)\;\mathbf{do}\; S_b$ by fixing $s_0, e_0$ prior to entry and executing $S_b$ sequentially for $i = s_0, s_0+1, \dots, e_0-1$, performing zero iterations if $s_0 \ge e_0$.
+
+\paragraph{Absorbing-Extremum Interval Lattice.}
+To prevent arithmetic wrap-around inside the verifier from unsoundly folding an overflowed value back into $[0, |\mathcal{B}|-1]$, we define the abstract domain over the complete lattice
+\begin{equation}
+    \mathcal{I} = \{\bot\} \cup \bigl\{ [l, u] \;\big|\; l \in \{-\infty\} \cup [-\Omega, \Omega],\; u \in [-\Omega, \Omega] \cup \{+\infty\},\; l \le u \bigr\}
+\end{equation}
+with $\Omega = 2^{62}$, join $[l_1,u_1]\sqcup[l_2,u_2]=[\min(l_1,l_2),\max(u_1,u_2)]$, and concretization $\gamma(\bot) = \emptyset$, $\gamma([l,u]) = \{z \in \mathbb{Z} \mid l \le z \le u\}$. Any arithmetic result exceeding $\Omega$ or falling below $-\Omega$ promotes strictly to the absorbing sentinel $+\infty$ or $-\infty$, satisfying $(+\infty) + c = +\infty$ and $(-\infty) + c = -\infty$ for all finite $c$.
+
+\paragraph{Sound Abstract Transfer Functions.}
+For signed multiplication $[a,b] \otimes^\sharp [c,d]$, the verifier returns $\top = [-\infty, +\infty]$ if either operand is non-finite, and otherwise computes the four-corner extremum $[\min(ac,ad,bc,bd), \max(ac,ad,bc,bd)]$ in 128-bit arithmetic before $\pm\Omega$ promotion. For bitwise masking with a positive constant $m = 2^k - 1$, two's-complement semantics require distinguishing non-negative intervals from intervals that may contain negative integers because $(-1) \mathbin{\&} \texttt{0xFF} = 255$:
+\begin{equation}
+    [l, u] \mathbin{\&^\sharp} m = \begin{cases}
+        \bot & \text{if } [l,u] = \bot, \\
+        [0, \min(u, m)] & \text{if } l \ge 0 \text{ with } \min(+\infty, m) = m, \\
+        [0, m] & \text{if } l < 0 \text{ or } l = -\infty.
+    \end{cases}
+    \label{eq:sound_bitmask}
+\end{equation}
+
+\paragraph{Affine Loop-Region Summary Side-Condition.}
+A loop body $G_{\text{body}}$ is \emph{loop-invariant affine} for a loop-carried variable $x$ if every update to $x$ inside $G_{\text{body}}$ takes the form $x \leftarrow x + e_\Delta$ where $e_\Delta$ does not read $x$ directly or transitively. Under this syntactic condition, a single topological pass over the acyclic body $G_{\text{body}}$ derives a per-iteration additive interval $[\Delta_l, \Delta_u]$ independent of the iteration index. For any loop-carried variable violating this condition, the summary operator conservatively assigns $\top$.
+
+\begin{theorem}[Soundness of Region-Summarized Verification]
+\label{thm:soundness}
+Let $d \in \mathcal{L}_{\text{DSL}}$ be a decoder with reduced graph $G_{\text{IR}}^{\downarrow}$ and host buffer contract $\mathcal{L} = \{|\mathcal{B}_j|\}$. If Algorithm~\ref{alg:verifier} returns \texttt{True}, then for every concrete initial state $(\rho_0, \mu_0)$ consistent with the entry intervals $\forall v,\; \rho_0(v) \in \gamma(\sigma_0^\sharp(v))$, concrete evaluation never faults, namely $\langle d, \rho_0, \mu_0 \rangle \not\Downarrow \mathbf{err}$.
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+We proceed by structural induction on $\mathcal{L}_{\text{DSL}}$ statements and topological induction over $G_{\text{IR}}^{\downarrow}$.
+First, for base expressions, constants and host-typed loads trivially satisfy $v \in \gamma(\sigma^\sharp(v))$, while signed addition, subtraction, four-corner multiplication, and absorbing $\pm\infty$ promotion preserve inclusion $v_1 \oplus v_2 \in \gamma(\sigma^\sharp(e_1) \oplus^\sharp \sigma^\sharp(e_2))$. For bitwise masking $v \mathbin{\&} m$ with $m = 2^k - 1$, non-negative $v$ satisfies $0 \le v \mathbin{\&} m \le \min(v, m)$, whereas negative $v$ under two's-complement arithmetic always maps into $[0, m]$, matching~(\ref{eq:sound_bitmask}).
+Second, at any structured branch join block $b$ with predecessors $p_1$ and $p_2$, monotonicity of $\sqcup$ guarantees $\gamma(\sigma^\sharp(p_1)) \cup \gamma(\sigma^\sharp(p_2)) \subseteq \gamma(\sigma^\sharp(p_1) \sqcup \sigma^\sharp(p_2))$.
+Third, for any bounded loop $\mathbf{for}\; i \in [e_s, e_e)\;\mathbf{do}\; S_b$, the concrete trip count $k = \max(0, e_0 - s_0)$ satisfies $0 \le k \le K = \max(0, u_{e_e} - l_{e_s})$. For every affine loop-carried variable $x$ initialized to $x_0 \in [l_x^0, u_x^0]$, each step adds $\delta_t \in [\Delta_l, \Delta_u]$, so after any $t \in [0, k]$ iterations
+\[
+    l_x^0 + K \cdot \min(0, \Delta_l) \le x_0 + \sum_{j=1}^{t} \delta_j \le u_x^0 + K \cdot \max(0, \Delta_u),
+\]
+proving that every intermediate and exit state lies inside the closed-form summary interval, while non-affine updates promote to $\top$ and fail the finite-bound check. Because Algorithm~\ref{alg:verifier} verifies $[l_{\text{idx}}, u_{\text{idx}}] \subseteq [0, |\mathcal{B}_j|-1]$ with finite endpoints for every $m(\text{idx}, \mathcal{B}_j) \in \mathcal{M}$, no concrete dereference can produce $\mathbf{err}$.
+\end{proof}
+
+\begin{theorem}[Bounded Termination and Linear Verification Complexity]
+\label{thm:complexity}
+Every well-formed decoder $d \in \mathcal{L}_{\text{DSL}}$ terminates in finitely many concrete steps, and Algorithm~\ref{alg:verifier} decides verification for nested bounded loops of arbitrary depth in $\mathcal{O}(|V| + |E|)$ time.
+\end{theorem}
+
+\begin{proof}[Proof Sketch]
+Because $\mathcal{L}_{\text{DSL}}$ excludes recursion and unbounded backward jumps, every $\mathbf{for}$ loop fixes finite bounds $(s_0, e_0)$ prior to entry, yielding a strict lexicographic ranking function over loop nest counters and guaranteeing termination. Summarizing loops bottom-up from innermost to outermost collapses each acyclic body $G_{\text{body}}$ exactly once in topological order and replaces it with an $\mathcal{O}(1)$ summary node in its parent region. Each basic block $v \in V$ and edge $e \in E$ is traversed at most a constant number of times, establishing strict $\mathcal{O}(|V| + |E|)$ worst-case complexity independent of runtime tuple counts $N$.
+\end{proof}

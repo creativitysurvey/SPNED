@@ -1,0 +1,50 @@
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{%
+\begin{tikzpicture}[
+    node distance=0.55cm and 0.65cm,
+    box/.style={draw=black!80, rectangle, rounded corners=2pt, align=left, font=\scriptsize, inner sep=5pt, fill=gray!5},
+    arrow/.style={-{Stealth[length=2.2mm]}, thick, draw=black!75}
+]
+
+\node[box, fill=yellow!8, text width=3.5cm] (dsl) {
+    \textbf{1. Decoder DSL ($\mathcal{L}_{\text{DSL}}$)}\\[2pt]
+    \texttt{for i in [0, N) do}\\
+    \texttt{~~s <- B\_in[i] \& 0xFF}\\
+    \texttt{~~v <- B\_dict[s]}\\
+    \texttt{~~B\_out[i] <- v}
+};
+
+\node[box, fill=blue!5, right=of dsl, text width=3.8cm] (ir) {
+    \textbf{2. Region-Summarized $G_{\text{IR}}^{\downarrow}$}\\[2pt]
+    Loop Trip Bound: $K = N$\\
+    $\text{BitMask}(s) \Rightarrow [0, 255]$\\
+    $\mathcal{M}_1$: $(i, \mathcal{B}_{\text{in}})$, $\mathcal{M}_2$: $(s, \mathcal{B}_{\text{dict}})$\\
+    $\mathcal{M}_3$: $(i, \mathcal{B}_{\text{out}})$
+};
+
+\node[box, fill=green!7, right=of ir, text width=3.9cm] (verify) {
+    \textbf{3. Interval Proof ($\mathcal{O}(|V|+|E|)$)}\\[2pt]
+    $i \in [0, N-1] \subseteq [0, |\mathcal{B}_{\text{in}}|-1]$\\
+    $s \in [0, 255] \subseteq [0, |\mathcal{B}_{\text{dict}}|-1]$\\
+    $i \in [0, N-1] \subseteq [0, |\mathcal{B}_{\text{out}}|-1]$\\
+    \textbf{Result:} Safe $\rightarrow$ Elide checks
+};
+
+\node[box, fill=red!6, right=of verify, text width=4.1cm] (jit) {
+    \textbf{4. Naked AVX2 Gather JIT ($\text{W}\oplus\text{X}$)}\\[2pt]
+    \texttt{vpmovzxbd ymm0,[rdi+r8]}\\
+    \texttt{vpcmpeqd~~ymm2,ymm2,ymm2}\\
+    \texttt{vpgatherdd ymm1,[rsi+ymm0*4],ymm2}\\
+    \texttt{vmovdqu~~~[rdx+r8*4],ymm1}
+};
+
+\draw[arrow] (dsl) -- (ir);
+\draw[arrow] (ir) -- (verify);
+\draw[arrow] (verify) -- (jit);
+
+\end{tikzpicture}%
+}
+\caption{Aligned end-to-end SPNED compilation and static proof pipeline on a 256-entry dictionary decoder. Sound bitwise masking bounds $s \in [0, 255]$ at compile time, enabling linear-time verification of all three buffer accesses and emission of branchless AVX2 gather machine code over separate input (\texttt{rdi}), dictionary (\texttt{rsi}), and output (\texttt{rdx}) pointers.}
+\label{fig:spned_pipeline}
+\end{figure*}

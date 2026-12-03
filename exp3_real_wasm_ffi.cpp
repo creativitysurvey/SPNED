@@ -62,8 +62,7 @@ public:
 };
 
 int main() {
-    std::cout << "=== Exp 3: Boundary Crossing & Tuple Batch Amortization (Wasmtime C API vs SPNED) ===\n";
-
+    std::cout << "=== Exp 3 (VLDBJ): Boundary Crossing, Batch Amortization & FFI Breakdown ===\n";
     std::vector<size_t> batch_tuples = {0, 1, 16, 64, 256, 1024, 4096, 16384, 65536};
     SpnedBatchJIT jit;
     auto spned_fn = jit.get();
@@ -100,13 +99,26 @@ int main() {
     const wasmtime_func_t* wasm_func = &run_extern.of.func;
     uint8_t* wasm_memory = wasmtime_memory_data(ctx, &mem_extern.of.memory);
 
-    std::cout << std::left << std::setw(14) << "Tuples"
-              << std::setw(14) << "Payload(B)"
-              << std::setw(20) << "SPNED (ns/call)"
-              << std::setw(20) << "Wasm (ns/call)"
-              << std::setw(18) << "SPNED (ns/tup)"
-              << "Wasm (ns/tup)\n";
-    std::cout << "------------------------------------------------------------------------------------------------------\n";
+    {
+        std::vector<int> warm(64, 5);
+        wasmtime_val_t wa[1], wr[1];
+        wa[0].kind = WASMTIME_I32; wa[0].of.i32 = 0;
+        for (int i = 0; i < 200000; ++i) {
+            spned_fn(warm.data(), 0);
+            spned_fn(warm.data(), 1);
+            wasmtime_func_call(ctx, wasm_func, wa, 1, wr, 0, nullptr);
+            asm volatile("" ::: "memory");
+        }
+    }
+
+    std::cout << std::left << std::setw(10) << "Tuples"
+              << std::setw(12) << "Bytes"
+              << std::setw(16) << "SPNED(ns)"
+              << std::setw(18) << "Wasm-Full(ns)"
+              << std::setw(18) << "Wasm-NoCpOut(ns)"
+              << std::setw(16) << "SPNED(ns/t)"
+              << "Wasm-Full(ns/t)\n";
+    std::cout << "--------------------------------------------------------------------------------------------------------\n";
 
     for (size_t count : batch_tuples) {
         size_t bytes = count * 4;
@@ -116,10 +128,13 @@ int main() {
         if (count >= 4096) ITERS = 20000;
         if (count >= 16384) ITERS = 5000;
 
-        spned_fn(data.data(), count);
         wasmtime_val_t args[1], results[1];
         args[0].kind = WASMTIME_I32; args[0].of.i32 = (int32_t)count;
-        wasmtime_func_call(ctx, wasm_func, args, 1, results, 0, nullptr);
+
+        for (int i = 0; i < 1000; ++i) {
+            spned_fn(data.data(), count);
+            wasmtime_func_call(ctx, wasm_func, args, 1, results, 0, nullptr);
+        }
 
         auto s1 = std::chrono::high_resolution_clock::now();
         for (int i = 0; i < ITERS; ++i) {
@@ -135,21 +150,59 @@ int main() {
             if (bytes > 0) std::memcpy(data.data(), wasm_memory, bytes);
             asm volatile("" ::: "memory");
         }
-        double wasm_ns = std::chrono::duration<double, std::nano>(std::chrono::high_resolution_clock::now() - s2).count() / ITERS;
+        double wasm_full_ns = std::chrono::duration<double, std::nano>(std::chrono::high_resolution_clock::now() - s2).count() / ITERS;
 
-        double sp_tup = (count == 0) ? spned_ns : (spned_ns / count);
-        double wa_tup = (count == 0) ? wasm_ns  : (wasm_ns / count);
+        auto s3 = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < ITERS; ++i) {
+            if (bytes > 0) std::memcpy(wasm_memory, data.data(), bytes);
+            wasmtime_func_call(ctx, wasm_func, args, 1, results, 0, nullptr);
+            asm volatile("" ::: "memory");
+        }
+        double wasm_nocpout_ns = std::chrono::duration<double, std::nano>(std::chrono::high_resolution_clock::now() - s3).count() / ITERS;
 
-        std::cout << std::left << std::setw(14) << count
-                  << std::setw(14) << bytes
+        double sp_t = (count == 0) ? spned_ns : (spned_ns / count);
+        double wf_t = (count == 0) ? wasm_full_ns : (wasm_full_ns / count);
+
+        std::cout << std::left << std::setw(10) << count
+                  << std::setw(12) << bytes
                   << std::fixed << std::setprecision(2)
-                  << std::setw(20) << spned_ns
-                  << std::setw(20) << wasm_ns
+                  << std::setw(16) << spned_ns
+                  << std::setw(18) << wasm_full_ns
+                  << std::setw(18) << wasm_nocpout_ns
                   << std::setprecision(3)
-                  << std::setw(18) << sp_tup
-                  << wa_tup << "\n";
+                  << std::setw(16) << sp_t
+                  << wf_t << "\n";
     }
-    std::cout << "------------------------------------------------------------------------------------------------------\n";
+    std::cout << "--------------------------------------------------------------------------------------------------------\n";
+
+    {
+        const size_t M = 4096, B = M * 4;
+        const int ITERS = 20000;
+        std::vector<int> data(M, 5);
+        wasmtime_val_t args[1], results[1], a0[1];
+        args[0].kind = WASMTIME_I32; args[0].of.i32 = (int32_t)M;
+        a0[0].kind = WASMTIME_I32;   a0[0].of.i32 = 0;
+
+        auto t_ffi = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < ITERS; ++i) { wasmtime_func_call(ctx, wasm_func, a0, 1, results, 0, nullptr); asm volatile("" ::: "memory"); }
+        double ffi_ns = std::chrono::duration<double, std::nano>(std::chrono::high_resolution_clock::now() - t_ffi).count() / ITERS;
+
+        auto t_cpin = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < ITERS; ++i) { std::memcpy(wasm_memory, data.data(), B); asm volatile("" ::: "memory"); }
+        double cpin_ns = std::chrono::duration<double, std::nano>(std::chrono::high_resolution_clock::now() - t_cpin).count() / ITERS;
+
+        auto t_exec = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < ITERS; ++i) { wasmtime_func_call(ctx, wasm_func, args, 1, results, 0, nullptr); asm volatile("" ::: "memory"); }
+        double exec_ns = std::chrono::duration<double, std::nano>(std::chrono::high_resolution_clock::now() - t_exec).count() / ITERS;
+
+        auto t_cpout = std::chrono::high_resolution_clock::now();
+        for (int i = 0; i < ITERS; ++i) { std::memcpy(data.data(), wasm_memory, B); asm volatile("" ::: "memory"); }
+        double cpout_ns = std::chrono::duration<double, std::nano>(std::chrono::high_resolution_clock::now() - t_cpout).count() / ITERS;
+
+        std::cout << "\n[Wasmtime 16KB Morsel Breakdown]: Empty-FFI=" << std::fixed << std::setprecision(1) << ffi_ns
+                  << " ns | Copy-In=" << cpin_ns << " ns | Wasm-Exec=" << (exec_ns - ffi_ns)
+                  << " ns | Copy-Out=" << cpout_ns << " ns\n";
+    }
 
     wasm_byte_vec_delete(&wasm_bytes);
     wasmtime_module_delete(module);

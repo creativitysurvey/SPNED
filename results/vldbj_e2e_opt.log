@@ -1,0 +1,12 @@
+=== VLDBJ End-to-End Vectorized Analytical Query (TPC-H Q6-Style, 10M Rows, 4096-Tuple Morsels) ===
+[+] Cold-Start JIT Compile (3 decoders: emit + mmap + mprotect + munmap): 37.43 us (12.48 us/decoder)
+
+Execution Engine                  Time (ms)   Scan (MT/s)   Slowdown vs Native
+--------------------------------------------------------------------------
+Native C++ (-O3 -mavx2)           14.79       676.1         1.00x
+SPNED-AVX2 (Verified Zero-Copy)   14.01       713.8         0.95x
+Wasm-SIMD128 (AnyBlox View)       23.15       432.1         1.56x
+Wasm-SIMD128 (Full Copy)          27.69       361.2         1.87x
+Wasm-Scalar (Full Copy)           33.31       300.2         2.25x
+--------------------------------------------------------------------------
+[+] Exact Q6 Revenue Checksum = 85382522515

@@ -5,10 +5,9 @@
 *.elf
 *.raw
 *.bin
+*.wasm
 decoder.c
-decoder.wasm
 bpf_decoder.c
-bpf_decoder.o
 /ae_final_metrics.log
 
 # Bootstrapped third-party dependencies
@@ -24,3 +23,11 @@ paper/*.out
 paper/*.fls
 paper/*.fdb_latexmk
 paper/*.synctex.gz
+paper_vldbj/*.aux
+paper_vldbj/*.bbl
+paper_vldbj/*.blg
+paper_vldbj/*.log
+paper_vldbj/*.out
+paper_vldbj/*.fls
+paper_vldbj/*.fdb_latexmk
+paper_vldbj/*.synctex.gz
