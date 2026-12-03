@@ -1,0 +1,24 @@
+=== VLDBJ Round 3: Real DuckDB Integration (Authentic TPC-H dbgen SF=2, 11.998M Lineitem Rows) ===
+
+[Scenario A] Sorted TPC-H SF=2 (11.998M rows, 122K-row Chunk-Header Zone Maps, Single-Thread DuckDB Q6)
+Engine                                                Time (ms)  Eff. Scan (MT/s)
+---------------------------------------------------------------------------------
+DuckDB Native In-Memory Table (Zone Maps)                  9.81            1223.3
+SPNED Verified Zero-Copy -> DuckDB Arrow Stream           16.11             745.0
+  (of which SPNED Decode-Only, 3 Cols)                     2.29            5236.4
+AnyBlox Wasm-SIMD128 View -> DuckDB Arrow Stream          17.12             700.9
+Wasm-SIMD128 Full Copy -> DuckDB Arrow Stream             20.83             575.9
+DuckDB Native Parquet (ZSTD, 122K Row Groups)             62.97             190.5
+---------------------------------------------------------------------------------
+
+[Scenario B] Unsorted TPC-H SF=2 (Full 11.998M-Row Scan, Zero Row-Group Pruning, Single-Thread DuckDB Q6)
+Engine                                                Time (ms)       Scan (MT/s)
+---------------------------------------------------------------------------------
+DuckDB Native In-Memory Table (Full 12M Scan)             43.00             279.0
+SPNED Verified Zero-Copy -> DuckDB Arrow Stream           55.89             214.7
+  (of which SPNED Decode-Only, 3 Cols, 12M Rows)          10.04            1195.1
+AnyBlox Wasm-SIMD128 View -> DuckDB Arrow Stream          58.20             206.1
+Wasm-SIMD128 Full Copy -> DuckDB Arrow Stream             68.40             175.4
+DuckDB Native Parquet (ZSTD, Full 12M Scan)              261.53              45.9
+---------------------------------------------------------------------------------
+[+] Exact TPC-H SF=2 Q6 Revenue Checksum Verified Across All 10 Runs = 2460935814185

@@ -1,0 +1,102 @@
+========================================================
+ SPNED VLDBJ Round 2 & Round 3 Extended Evaluation Suite
+========================================================
+
+>>> [0] Cross-compiling Unified Wasm-SIMD128 Module (wasm_round23_simd128.wasm)...
+
+>>> [1] Round 2A & 2B: Cascading Loop Fusion & Concurrent Code-Cache TLB Shootdown...
+=== VLDBJ Round 2A: Cascading Loop Fusion Ablation (10M Tuples, 5 Trials) ===
+  Unfused Two-Stage (Materialized 40MB Buffer): 779.6 MT/s
+  Fused Single-Pass IR (Zero Intermediate):     1824.8 MT/s  (2.34x speedup)
+
+=== VLDBJ Round 2B: Concurrent Code-Cache vs. Per-Batch W^X TLB Shootdown (4096-Tuple Morsels) ===
+Threads   Cached Hit (us/morsel)  Uncached mprotect (us)    Speedup
+------------------------------------------------------------------------
+1         8.77                    21.97                     2.5x
+4         9.69                    120.01                    12.4x
+8         10.16                   281.92                    27.8x
+16        15.67                   700.38                    44.7x
+20        14.76                   905.39                    61.3x
+40        24.99                   1976.37                   79.1x
+
+>>> [2] Round 2C, 2D & 2E: Bit-Width, Dictionary Cache-Hierarchy GDS & Selectivity Sweeps...
+=== VLDBJ Round 2C: Bit-Width Sensitivity Sweep (FOR+BitPack, 10M Tuples, MT/s) ===
+BitWidth    Native(-O3)   SPNED-JIT     AnyBlox(NoCpOut)  Wasm-SIMD(Full)
+----------------------------------------------------------------------------
+4-bit       960.8         2129.9        1051.9            663.0
+8-bit       1914.2        2123.0        1744.4            1166.9
+12-bit      759.0         1497.1        526.6             406.9
+16-bit      1457.1        1708.0        1266.8            1015.5
+24-bit      1614.8        1568.1        265.6             230.6
+
+=== VLDBJ Round 2D: Dictionary Size / Cache Hierarchy GDS Sweep (10M Tuples, MT/s) ===
+DictSize(Tier)    Native(-O3)   SPNED-SWGather  SPNED-HWGather  AnyBlox(NoCpOut)
+--------------------------------------------------------------------------------
+256 (1KB, L1)     1295.1        1472.7          619.7           692.2
+4K (16KB, L1)     1347.2        1420.1          614.1           697.2
+64K (256KB, L2)   1171.5        1259.6          872.3           951.7
+1M (4MB, L3/RAM)  522.5         557.3           465.4           390.2
+
+=== VLDBJ Round 2E: Selectivity Sweep (10M Tuples, MT/s) ===
+Selectivity   Native(-O3)   SPNED-AVX2      SPNED-Scalar
+------------------------------------------------------------
+1%            4008.6        4062.8          1419.7
+10%           4009.7        4065.6          1475.9
+50%           4036.8        4078.8          1184.0
+90%           3975.5        4079.1          1906.0
+
+>>> [3] Round 2 Unified Wasm-SIMD128 Exp 3 (Boundary Crossing + Cold-Start + 16KB Breakdown)...
+=== Exp 3 (Unified Wasm-SIMD128): Boundary Crossing & 16KB Morsel Breakdown ===
+[+] Wasmtime-SIMD128 Cold-Start Compile (wasmtime_module_new): 5069.8 us
+
+Tuples    SPNED(ns)       WasmSIMD-Full(ns)   AnyBlox-View(ns)    SPNED(ns/t)     AnyBlox(ns/t)
+---------------------------------------------------------------------------------------------------
+0         3.05            89.64               89.73               3.051           89.735
+1         4.40            97.78               94.41               4.400           94.405
+16        5.29            100.16              97.34               0.331           6.084
+64        22.23           124.75              109.88              0.347           1.717
+256       30.10           158.11              146.21              0.118           0.571
+1024      113.96          458.34              292.70              0.111           0.286
+4096      460.60          961.94              840.25              0.112           0.205
+16384     1978.17         7164.29             5169.19             0.121           0.316
+65536     8366.64         28479.74            19613.69            0.128           0.299
+
+[Wasm-SIMD128 16KB Morsel Breakdown]: Empty-FFI=89.7 ns | Copy-In=121.2 ns | WasmSIMD-Exec=616.7 ns | Copy-Out=121.1 ns
+
+>>> [4] Round 2 Unified Wasm-SIMD128 + AnyBlox View Exp 4 (Dual-Socket NUMA Scaling)...
+=== Exp 4 (Unified Wasm-SIMD128 + AnyBlox View): Dual-Socket NUMA Scaling (100M Tuples / 400MB) ===
+Thrds   STREAM(GB/s)  Native(R+W GB/s)  SPNED(R+W GB/s)   AnyBlox-SIMD(MT/s)    WasmSIMD-Full(MT/s)
+-----------------------------------------------------------------------------------------------------
+1       20.90         23.23             22.94             1445.7                989.5
+4       50.88         56.54             56.22             3468.1                2367.1
+8       62.43         63.48             63.14             3961.0                2677.0
+16      65.00         65.96             61.72             4157.8                2782.6
+20      65.02         66.19             66.43             4101.0                2758.3
+32      102.99        107.30            107.04            6679.1                4494.6
+40      99.45         106.96            108.37            7417.4                5216.8
+64      53.42         88.04             91.23             6487.7                4400.7
+
+>>> [5] Round 2F: PREVAIL & eBPF Bytecode Comparison...
+=== VLDBJ Round 2F: Quantitative Comparison vs. PREVAIL eBPF Verifier ===
+[+] Compiled 4 columnar decoders to eBPF ELF (vldbj_ebpf_decoders.o):
+  3 spned_bp      00000088 0000000000000000 TEXT
+  4 spned_dict    00000098 0000000000000000 TEXT
+  5 spned_ree     000001a0 0000000000000000 TEXT
+  6 spned_fsst    00000260 0000000000000000 TEXT
+[+] Attempting to build PREVAIL (ubpf/external/ebpf-verifier)...
+[Notice] PREVAIL build skipped (missing boost/yaml-cpp headers on host). Reporting eBPF bytecode instruction counts:
+  Section spned_bp: 17 BPF instructions
+  Section spned_dict: 19 BPF instructions
+  Section spned_ree: 52 BPF instructions
+  Section spned_fsst: 76 BPF instructions
+
+>>> [6] Round 3A: DuckDB Real TPC-H SF=2 End-to-End Integration...
+=== VLDBJ Round 3: Real DuckDB Integration (Authentic TPC-H dbgen SF=2, ~12M Lineitem Rows) ===
+[Notice] Python package missing (No module named 'duckdb'). Install via: pip install duckdb pyarrow
+
+>>> [7] Round 3B: Generating Official Springer Nature sn-jnl Manuscript...
+[+] Downloading Springer Nature official sn-jnl LaTeX template from CTAN...
+
+========================================================
+ ALL ROUND 2 & ROUND 3 EVALUATIONS COMPLETED
+========================================================

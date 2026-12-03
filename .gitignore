@@ -31,3 +31,4 @@ paper_vldbj/*.out
 paper_vldbj/*.fls
 paper_vldbj/*.fdb_latexmk
 paper_vldbj/*.synctex.gz
+*.so

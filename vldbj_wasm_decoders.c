@@ -50,3 +50,10 @@ uint32_t fsst_decode(uint32_t in_off, uint32_t in_len, uint32_t tab_off, uint32_
     }
     return o;
 }
+
+typedef unsigned short uint16_t;
+void for_bp16(uint32_t in_off, uint32_t out_off, uint32_t n, int32_t base) {
+    const uint16_t* __restrict in = (const uint16_t*)in_off;
+    int32_t* __restrict out = (int32_t*)out_off;
+    for (uint32_t i = 0; i < n; ++i) out[i] = base + (int32_t)in[i];
+}
