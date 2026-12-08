@@ -3,7 +3,7 @@ import numpy as np
 import duckdb
 import pyarrow as pa
 
-print("=== VLDBJ Round 3: Real DuckDB Integration (Authentic TPC-H dbgen SF=2, 11.998M Lineitem Rows) ===")
+print("=== COMPSAC Real DuckDB Integration (Authentic TPC-H dbgen SF=2, 11.998M Lineitem Rows) ===")
 
 lib = ctypes.CDLL(os.path.abspath("libspned_duckdb.so"))
 lib.spned_init.argtypes = [ctypes.c_char_p]
@@ -70,9 +70,13 @@ disc_s  = tbl_s["disc_pct"].to_numpy(zero_copy_only=False).astype(np.int32)
 date_s  = tbl_s["ship_key"].to_numpy(zero_copy_only=False).astype(np.int32)
 price_s = tbl_s["ext_cents"].to_numpy(zero_copy_only=False).astype(np.int64)
 N = len(qty_s)
+raw_4col_mb = (qty_s.nbytes + disc_s.nbytes + date_s.nbytes + price_s.nbytes) / (1024.0 * 1024.0)
+raw_3col_mb = (qty_s.nbytes + disc_s.nbytes + date_s.nbytes) / (1024.0 * 1024.0)
 
 con.execute("CREATE TABLE li_sorted AS SELECT * FROM tbl_s;")
-con.execute("COPY li_sorted TO '/tmp/spned_sf2_sorted.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")
+con.execute("COPY li_sorted TO '/tmp/spned_sf2_sorted_zstd.parquet'   (FORMAT PARQUET, COMPRESSION ZSTD,   ROW_GROUP_SIZE 122880);")
+con.execute("COPY li_sorted TO '/tmp/spned_sf2_sorted_snappy.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 122880);")
+con.execute("COPY li_sorted TO '/tmp/spned_sf2_sorted_none.parquet'   (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 122880);")
 
 q_sorted = "SELECT SUM(ext_cents * disc_pct) FROM {src} WHERE ship_key BETWEEN 19940101 AND 19941231 AND disc_pct BETWEEN 5 AND 7 AND qty < 24"
 ref_s = con.execute(q_sorted.format(src="li_sorted")).fetchall()[0][0]
@@ -82,8 +86,8 @@ uniq_d, d_codes = np.unique(disc_s, return_inverse=True)
 dict_d = np.zeros(256, dtype=np.int32)
 dict_d[:len(uniq_d)] = uniq_d
 
-# Build 122,880-row chunks with Chunk-Header (min_date, max_date) metadata
 chunks_s = []
+spned_s_3col_bytes = 0
 for off in range(0, N, RG):
     end = min(N, off + RG)
     ln = end - off
@@ -93,10 +97,11 @@ for off in range(0, N, RG):
     chg = np.flatnonzero(np.diff(dt) != 0)
     re_arr = np.ascontiguousarray(np.append(chg + 1, ln).astype(np.uint32))
     rv_arr = np.ascontiguousarray(dt[re_arr - 1].astype(np.int32))
-    pr_pa  = pa.array(price_s[off:end])
+    spned_s_3col_bytes += cq.nbytes + cd.nbytes + re_arr.nbytes + rv_arr.nbytes
+    # Note: ext_cents (64-bit) is passed as pre-materialized PyArrow column (shared across SPNED & Wasm paths)
+    pr_pa = pa.array(price_s[off:end])
     chunks_s.append((int(dt[0]), int(dt[-1]), ln, cq, cd, rv_arr, re_arr, pr_pa))
 
-# Pre-allocated 4-slot ring buffers (L2-resident!)
 ring_q = [np.empty(RG, dtype=np.int32) for _ in range(4)]
 ring_d = [np.empty(RG, dtype=np.int32) for _ in range(4)]
 ring_t = [np.empty(RG, dtype=np.int32) for _ in range(4)]
@@ -157,9 +162,19 @@ ms_s_sp   = bench_ms(run_spned_sorted, ref_s)
 ms_s_dec  = bench_ms(run_spned_sorted_decode_only, ref_s)
 ms_s_ab   = bench_ms(lambda: run_wasm_sorted(0), ref_s)
 ms_s_wf   = bench_ms(lambda: run_wasm_sorted(1), ref_s)
-ms_s_pq   = bench_ms(lambda: con.execute(q_sorted.format(src="read_parquet('/tmp/spned_sf2_sorted.parquet')")).fetchall()[0][0], ref_s)
+ms_s_pqz  = bench_ms(lambda: con.execute(q_sorted.format(src="read_parquet('/tmp/spned_sf2_sorted_zstd.parquet')")).fetchall()[0][0], ref_s)
+ms_s_pqs  = bench_ms(lambda: con.execute(q_sorted.format(src="read_parquet('/tmp/spned_sf2_sorted_snappy.parquet')")).fetchall()[0][0], ref_s)
+ms_s_pqn  = bench_ms(lambda: con.execute(q_sorted.format(src="read_parquet('/tmp/spned_sf2_sorted_none.parquet')")).fetchall()[0][0], ref_s)
 
-print(f"\n[Scenario A] Sorted TPC-H SF=2 (11.998M rows, 122K-row Chunk-Header Zone Maps, Single-Thread DuckDB Q6)")
+sz_s_zstd   = os.path.getsize("/tmp/spned_sf2_sorted_zstd.parquet")   / (1024.0 * 1024.0)
+sz_s_snappy = os.path.getsize("/tmp/spned_sf2_sorted_snappy.parquet") / (1024.0 * 1024.0)
+sz_s_none   = os.path.getsize("/tmp/spned_sf2_sorted_none.parquet")   / (1024.0 * 1024.0)
+sz_s_spned_3col = spned_s_3col_bytes / (1024.0 * 1024.0)
+
+print(f"\n[Scenario A] Sorted TPC-H SF=2 ({N/1e6:.3f}M rows, 122K-row Zone Maps, Single-Thread DuckDB Q6)")
+print(f"  Storage Footprint: Raw 4-Col={raw_4col_mb:.2f} MB (3-Key Cols={raw_3col_mb:.2f} MB) | "
+      f"SPNED 3-Key={sz_s_spned_3col:.2f} MB ({raw_3col_mb/sz_s_spned_3col:.2f}x; +ext_cents uncomp={price_s.nbytes/(1024*1024):.2f} MB) | "
+      f"Parquet ZSTD={sz_s_zstd:.2f} MB | Snappy={sz_s_snappy:.2f} MB | Uncomp={sz_s_none:.2f} MB")
 print(f"{'Engine':<52} {'Time (ms)':>10} {'Eff. Scan (MT/s)':>17}")
 print("-" * 81)
 print(f"{'DuckDB Native In-Memory Table (Zone Maps)':<52} {ms_s_duck:>10.2f} {N/ms_s_duck/1000.0:>17.1f}")
@@ -167,7 +182,9 @@ print(f"{'SPNED Verified Zero-Copy -> DuckDB Arrow Stream':<52} {ms_s_sp:>10.2f}
 print(f"{'  (of which SPNED Decode-Only, 3 Cols)':<52} {ms_s_dec:>10.2f} {N/ms_s_dec/1000.0:>17.1f}")
 print(f"{'AnyBlox Wasm-SIMD128 View -> DuckDB Arrow Stream':<52} {ms_s_ab:>10.2f} {N/ms_s_ab/1000.0:>17.1f}")
 print(f"{'Wasm-SIMD128 Full Copy -> DuckDB Arrow Stream':<52} {ms_s_wf:>10.2f} {N/ms_s_wf/1000.0:>17.1f}")
-print(f"{'DuckDB Native Parquet (ZSTD, 122K Row Groups)':<52} {ms_s_pq:>10.2f} {N/ms_s_pq/1000.0:>17.1f}")
+print(f"{'DuckDB Native Parquet (Uncompressed, 122K RG)':<52} {ms_s_pqn:>10.2f} {N/ms_s_pqn/1000.0:>17.1f}")
+print(f"{'DuckDB Native Parquet (Snappy, 122K RG)':<52} {ms_s_pqs:>10.2f} {N/ms_s_pqs/1000.0:>17.1f}")
+print(f"{'DuckDB Native Parquet (ZSTD, 122K RG)':<52} {ms_s_pqz:>10.2f} {N/ms_s_pqz/1000.0:>17.1f}")
 print("-" * 81)
 
 # ==============================================================================
@@ -189,7 +206,9 @@ day_u   = tbl_u["ship_key"].to_numpy(zero_copy_only=False).astype(np.int32)
 price_u = tbl_u["ext_cents"].to_numpy(zero_copy_only=False).astype(np.int64)
 
 con.execute("CREATE TABLE li_unsorted AS SELECT * FROM tbl_u;")
-con.execute("COPY li_unsorted TO '/tmp/spned_sf2_unsorted.parquet' (FORMAT PARQUET, COMPRESSION ZSTD, ROW_GROUP_SIZE 122880);")
+con.execute("COPY li_unsorted TO '/tmp/spned_sf2_unsorted_zstd.parquet'   (FORMAT PARQUET, COMPRESSION ZSTD,   ROW_GROUP_SIZE 122880);")
+con.execute("COPY li_unsorted TO '/tmp/spned_sf2_unsorted_snappy.parquet' (FORMAT PARQUET, COMPRESSION SNAPPY, ROW_GROUP_SIZE 122880);")
+con.execute("COPY li_unsorted TO '/tmp/spned_sf2_unsorted_none.parquet'   (FORMAT PARQUET, COMPRESSION UNCOMPRESSED, ROW_GROUP_SIZE 122880);")
 
 q_unsorted = "SELECT SUM(ext_cents * disc_pct) FROM {src} WHERE ship_key BETWEEN 731 AND 1095 AND disc_pct BETWEEN 5 AND 7 AND qty < 24"
 ref_u = con.execute(q_unsorted.format(src="li_unsorted")).fetchall()[0][0]
@@ -199,12 +218,14 @@ base_day = int(day_u.min())
 _, d_codes_u = np.unique(disc_u, return_inverse=True)
 
 chunks_u = []
+spned_u_3col_bytes = 0
 for off in range(0, N, RG):
     end = min(N, off + RG)
     ln = end - off
     cq = np.ascontiguousarray((qty_u[off:end] - base_q).astype(np.uint8))
     cd = np.ascontiguousarray(d_codes_u[off:end].astype(np.uint8))
     cy = np.ascontiguousarray((day_u[off:end] - base_day).astype(np.uint16))
+    spned_u_3col_bytes += cq.nbytes + cd.nbytes + cy.nbytes
     pr_pa = pa.array(price_u[off:end])
     chunks_u.append((ln, cq, cd, cy, pr_pa))
 
@@ -257,9 +278,18 @@ ms_u_sp   = bench_ms(run_spned_unsorted, ref_u)
 ms_u_dec  = bench_ms(run_spned_unsorted_decode_only, ref_u)
 ms_u_ab   = bench_ms(lambda: run_wasm_unsorted(0), ref_u)
 ms_u_wf   = bench_ms(lambda: run_wasm_unsorted(1), ref_u)
-ms_u_pq   = bench_ms(lambda: con.execute(q_unsorted.format(src="read_parquet('/tmp/spned_sf2_unsorted.parquet')")).fetchall()[0][0], ref_u)
+ms_u_pqz  = bench_ms(lambda: con.execute(q_unsorted.format(src="read_parquet('/tmp/spned_sf2_unsorted_zstd.parquet')")).fetchall()[0][0], ref_u)
+ms_u_pqs  = bench_ms(lambda: con.execute(q_unsorted.format(src="read_parquet('/tmp/spned_sf2_unsorted_snappy.parquet')")).fetchall()[0][0], ref_u)
+ms_u_pqn  = bench_ms(lambda: con.execute(q_unsorted.format(src="read_parquet('/tmp/spned_sf2_unsorted_none.parquet')")).fetchall()[0][0], ref_u)
 
-print(f"\n[Scenario B] Unsorted TPC-H SF=2 (Full 11.998M-Row Scan, Zero Row-Group Pruning, Single-Thread DuckDB Q6)")
+sz_u_zstd   = os.path.getsize("/tmp/spned_sf2_unsorted_zstd.parquet")   / (1024.0 * 1024.0)
+sz_u_snappy = os.path.getsize("/tmp/spned_sf2_unsorted_snappy.parquet") / (1024.0 * 1024.0)
+sz_u_none   = os.path.getsize("/tmp/spned_sf2_unsorted_none.parquet")   / (1024.0 * 1024.0)
+sz_u_spned_3col = spned_u_3col_bytes / (1024.0 * 1024.0)
+
+print(f"\n[Scenario B] Unsorted TPC-H SF=2 (Full {N/1e6:.3f}M-Row Scan, Zero Pruning, Single-Thread DuckDB Q6)")
+print(f"  Storage Footprint: SPNED 3-Key={sz_u_spned_3col:.2f} MB ({raw_3col_mb/sz_u_spned_3col:.2f}x) | "
+      f"Parquet ZSTD={sz_u_zstd:.2f} MB | Snappy={sz_u_snappy:.2f} MB | Uncomp={sz_u_none:.2f} MB")
 print(f"{'Engine':<52} {'Time (ms)':>10} {'Scan (MT/s)':>17}")
 print("-" * 81)
 print(f"{'DuckDB Native In-Memory Table (Full 12M Scan)':<52} {ms_u_duck:>10.2f} {N/ms_u_duck/1000.0:>17.1f}")
@@ -267,9 +297,12 @@ print(f"{'SPNED Verified Zero-Copy -> DuckDB Arrow Stream':<52} {ms_u_sp:>10.2f}
 print(f"{'  (of which SPNED Decode-Only, 3 Cols, 12M Rows)':<52} {ms_u_dec:>10.2f} {N/ms_u_dec/1000.0:>17.1f}")
 print(f"{'AnyBlox Wasm-SIMD128 View -> DuckDB Arrow Stream':<52} {ms_u_ab:>10.2f} {N/ms_u_ab/1000.0:>17.1f}")
 print(f"{'Wasm-SIMD128 Full Copy -> DuckDB Arrow Stream':<52} {ms_u_wf:>10.2f} {N/ms_u_wf/1000.0:>17.1f}")
-print(f"{'DuckDB Native Parquet (ZSTD, Full 12M Scan)':<52} {ms_u_pq:>10.2f} {N/ms_u_pq/1000.0:>17.1f}")
+print(f"{'DuckDB Native Parquet (Uncompressed, Full 12M)':<52} {ms_u_pqn:>10.2f} {N/ms_u_pqn/1000.0:>17.1f}")
+print(f"{'DuckDB Native Parquet (Snappy, Full 12M)':<52} {ms_u_pqs:>10.2f} {N/ms_u_pqs/1000.0:>17.1f}")
+print(f"{'DuckDB Native Parquet (ZSTD, Full 12M Scan)':<52} {ms_u_pqz:>10.2f} {N/ms_u_pqz/1000.0:>17.1f}")
 print("-" * 81)
-print(f"[+] Exact TPC-H SF=2 Q6 Revenue Checksum Verified Across All 10 Runs = {ref_s}")
+print(f"[+] Exact TPC-H SF=2 Q6 Revenue Checksum Verified Across All 14 Runs = {ref_s}")
 
-for fp in ["/tmp/spned_sf2_sorted.parquet", "/tmp/spned_sf2_unsorted.parquet"]:
+for fp in ["/tmp/spned_sf2_sorted_zstd.parquet", "/tmp/spned_sf2_sorted_snappy.parquet", "/tmp/spned_sf2_sorted_none.parquet",
+           "/tmp/spned_sf2_unsorted_zstd.parquet", "/tmp/spned_sf2_unsorted_snappy.parquet", "/tmp/spned_sf2_unsorted_none.parquet"]:
     if os.path.exists(fp): os.remove(fp)

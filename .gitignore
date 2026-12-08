@@ -31,4 +31,15 @@ paper_vldbj/*.out
 paper_vldbj/*.fls
 paper_vldbj/*.fdb_latexmk
 paper_vldbj/*.synctex.gz
+paper_compsac/*.aux
+paper_compsac/*.bbl
+paper_compsac/*.blg
+paper_compsac/*.log
+paper_compsac/*.out
+paper_compsac/*.fls
+paper_compsac/*.fdb_latexmk
+paper_compsac/*.synctex.gz
+tests/*_bin
+__pycache__/
+*.pyc
 *.so

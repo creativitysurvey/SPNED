@@ -1,0 +1,229 @@
+=== COMPSAC 2027 Artifact Run (2026-12-07T10:24:52Z) ===
+CPU(s):                                  2
+On-line CPU(s) list:                     0,1
+Model name:                              Intel(R) Xeon(R) CPU @ 2.30GHz
+L1d cache:                               32 KiB (1 instance)
+L2 cache:                                256 KiB (1 instance)
+L3 cache:                                45 MiB (1 instance)
+NUMA node(s):                            1
+NUMA node0 CPU(s):                       0,1
+Not affected
+
+=== [1/5] Testing All 12 .dsl Decoders End-to-End (Bit-Exact Parity, N=10003) ===
+  Host CPU: AVX2=1, BMI2=1, GDS=Not affected
+  [PASS] for_bp4.dsl (AVX2 + Scalar, N=10003)
+  [PASS] for_bp8.dsl (AVX2 + Scalar, N=10003)
+  [PASS] for_bp12.dsl (exact tight-tail, N=10003)
+  [PASS] for_bp16.dsl (AVX2, N=10003)
+  [PASS] for_bp24.dsl (exact 3B-per-elt tail, N=10003)
+  [PASS] dict_u8.dsl (SWGather + HWGather + Scalar, N=10003)
+  [PASS] dict_u32.dsl (DICT_MASK=4095, SWGather + HWGather, N=10003)
+  [PASS] ree.dsl (AVX2 8/4-wide + scalar, N=10003)
+  [PASS] fsst.dsl (dependence=scalar, exact +8B tail slack, out_bytes=22262)
+  [PASS] fused_dict_for.dsl (IR fusion 2->1 loops, 0B tmp, N=10003)
+  [PASS] filter_sel.dsl (AVX2 + Scalar reduction, sum=24522)
+  [PASS] transform_vec.dsl + dynamic AST mutation (v+25)*3 (N=10003)
+
+=== [2/5] Running 16-Case Adversarial Red-Team Suite ===
+  [PASS] A1: Signed bitmask bypass ([-1,5] & 0xFF vs cap=16) -> REJECT
+  [PASS] A2: Safe positive bitmask ([0,5] & 0xFF vs cap=16) -> ACCEPT
+  [PASS] A3: Absorbing +INF mul+sub wrap-around -> REJECT
+  [PASS] A4: Negative index underflow ([-4,100] vs cap=1024) -> REJECT
+  [PASS] A5: FSST 8B store missing tail slack (cap=800000) -> REJECT
+  [PASS] A6: FSST 8B store with exact +8B slack (cap=800008) -> ACCEPT
+  [PASS] A7: Shift count >= 64 ([0,64]) promotes to top -> REJECT
+  [PASS] A8: Negative logical right shift ([-1,5] >>> 1) -> REJECT
+  [PASS] A9: Non-affine multiplicative loop recurrence (x <- x*2) -> REJECT
+  [PASS] A10: Unguarded escape read in[i+1] without branch refinement -> REJECT
+  [PASS] A11: REE without validated chunk-header precondition -> REJECT
+  [PASS] A12: Left-shift absorbing overflow + sub back-fold attempt -> REJECT
+  [PASS] A13: Coupled quadratic loop recurrence (y <- y+x; x <- x+1) -> REJECT
+  [PASS] A14: Aliased reset loop recurrence (t <- x; x <- t+5) -> REJECT
+  [PASS] A15: One-sided branch-local variable escape (if c then x<-0) -> REJECT
+  [PASS] A16: Nested loop mutating outer induction var (i <- i - 1) -> REJECT
+  [PASS] Fusion safety: unconsumed role tmp producer OOB load preserved & rejected
+
+=== [3/5] Testing Concurrent SHA-256 Code Cache (8 Threads x 200 Lookups) ===
+  [PASS] Cache size=1, misses=1, hits=1599 (all threads share 1 W^X page)
+
+=== [4/5] Testing Turing-Incomplete Syntax & Parser Hardening ===
+  [PASS] Rejected Turing-complete while loop cleanly: Turing-complete construct forbidden in L_DSL: while
+  [PASS] Rejected 100-level deep expr/stmt nesting DoS: DSL nesting depth exceeds limit
+  [PASS] Rejected duplicate buffer declaration: Duplicate DSL declaration: in
+  [PASS] Rejected truncated EOF input cleanly: DSL parse error: expected ')' near ''
+  [PASS] Rejected >6 ABI arguments at parse time: Too many ABI arguments (>6)
+
+=== [3b] Testing Signed Negative Loop Bound Safety (n = -1, 0) ===
+  [PASS] All 8 signed i64 kernel types (for_bp{4,8,12,24}, dict_u8, ree, fsst, filter_sel) return 0-trip on n=-1 and n=0
+
+=== [5/5] Differential Soundness Fuzzer (10,000 Random Expressions & Bounded Loops) ===
+  [PASS] 10,000/10,000 random programs checked (accepted=2625, rejected=7375, concrete_evals=15942, OOB escapes=0)
+
+ALL COMPILER, VERIFIER, RED-TEAM, FUZZER & CODEGEN TESTS PASSED!
+
+=== Exp 2A: Real Absorbing-Interval Verifier Precision & Non-Vacuous FAR (10,000 Runs/Encoding) ===
+Encoding Scheme       |V|     |E|     Latency (us)  FRR (%)     FAR (%)     Unsafe Caught
+---------------------------------------------------------------------------------------
+Integer Dictionary    8       8       2.35          0.00        0.00        5000/5000
+Scalar Bit-packing    7       7       1.94          0.00        0.00        5000/5000
+Run-End (REE)         13      14      5.66          0.00        0.00        5000/5000
+REE + Dictionary      14      15      6.20          0.70        0.00        5000/5000
+FSST String           20      22      11.82         0.50        0.00        5000/5000
+Multi-Staged          14      15      7.31          1.56        0.00        5000/5000
+[+] Non-vacuous Soundness Summary: 0/30000 false acceptances (FAR = 0.00%).
+
+=== Exp 2B: Asymptotic O(|V|+|E|) Scaling Across Synthetic Stress-Test DAGs ===
+Profile (|V|, |E|)        |V|+|E|       Verifier Latency (us)
+-------------------------------------------------------------------------------
+P1 (|V|=10, |E|=12)       22            0.70 us
+P2 (|V|=50, |E|=65)       115           3.88 us
+P3 (|V|=100, |E|=130)     230           7.79 us
+P4 (|V|=250, |E|=320)     570           18.68 us
+P5 (|V|=500, |E|=650)     1150          36.61 us
+P6 (|V|=1000, |E|=1300)   2300          73.49 us
+
+=== COMPSAC Security Red-Team Adversarial Suite (16 Cases via SpnedEngine) ===
+  [PASS] A1: Signed bitmask bypass ([-1,5] & 0xFF vs cap=16)        -> Verifier=REJECT
+  [PASS] A2: Safe positive bitmask ([0,5] & 0xFF vs cap=16)         -> Verifier=ACCEPT
+  [PASS] A3: Absorbing +INF mul+sub wrap-around                     -> Verifier=REJECT
+  [PASS] A4: Negative index underflow ([-4,100] vs cap=1024)        -> Verifier=REJECT
+  [PASS] A5: FSST 8B store missing tail slack (cap=800000)          -> Verifier=REJECT
+  [PASS] A6: FSST 8B store with exact +8B slack (cap=800008)        -> Verifier=ACCEPT
+  [PASS] A7: Shift count >= 64 ([0,64]) promotes to top             -> Verifier=REJECT
+  [PASS] A8: Negative logical right shift ([-1,5] >>> 1)            -> Verifier=REJECT
+  [PASS] A9: Non-affine multiplicative loop (x <- x * 2)            -> Verifier=REJECT
+  [PASS] A10: Unguarded escape read in[i+1] without branch guard    -> Verifier=REJECT
+  [PASS] A11: REE without validated chunk-header precondition       -> Verifier=REJECT
+  [PASS] A12: Left-shift absorbing overflow + sub back-fold         -> Verifier=REJECT
+  [PASS] A13: Coupled quadratic loop recurrence (y <- y+x; x <- x+1) -> Verifier=REJECT
+  [PASS] A14: Aliased reset loop recurrence (t <- x; x <- t+5)      -> Verifier=REJECT
+  [PASS] A15: One-sided branch-local variable escape (if c then x<-0) -> Verifier=REJECT
+  [PASS] A16: Nested loop mutating outer induction var (i <- i - 1) -> Verifier=REJECT
+  Result: 16/16 adversarial & boundary cases verified (FAR = 0.00%).
+
+=== Real Columnar Decoders Benchmark (5 Trials, CPU-0 Pinned, Bit-Exact Verified) ===
+Decoder               Native-O3         SPNED-JIT         SPNED-Scalar      AnyBlox(NoCpOut)  WasmSIMD(Full)    WasmSca(Full)     uBPF-JIT        SPNED Out GB/s
+--------------------------------------------------------------------------------------------------------------------------------------------------
+FOR+BitPack (MT/s)    1881.8+/-40.4     1880.9+/-45.1     820.9+/-9.1       1566.5+/-58.3     654.6+/-34.5      521.9+/-7.6       488.1+/-12.7    7.52 GB/s
+Dict-HWGather (MT/s)  569.8+/-28.7      534.4+/-75.3      0.0+/-0.0         0.0+/-0.0         0.0+/-0.0         0.0+/-0.0         0.0+/-0.0       2.14 GB/s
+Dict-SWGather (MT/s)  1697.7+/-143.1    1615.4+/-190.2    807.7+/-22.3      813.6+/-35.3      417.3+/-51.1      474.4+/-23.3      606.9+/-20.3    6.46 GB/s
+REE Expand (MT/s)     1614.4+/-45.4     1382.2+/-84.2     903.8+/-30.7      1039.0+/-9.9      558.8+/-9.8       448.6+/-5.8       428.7+/-3.7     5.53 GB/s
+FSST String (MB/s)    3197.3+/-87.9     2543.8+/-45.1     2543.8+/-45.1     1617.8+/-65.2     1205.7+/-27.6     1418.7+/-33.7     726.8+/-13.0    2.54 GB/s
+----------------------------------------------------------------------------------------------------------------------------------
+
+=== COMPSAC End-to-End Vectorized Analytical Query (TPC-H Q6-Style, 10M Rows, 4096-Tuple Morsels) ===
+[+] SPNED Full End-to-End Cold-Start (3 Q6 decoders: parse=27.98 us, verify=17.26 us, codegen+W^X=40.06 us, total=86.08 us / 28.69 us per decoder)
+[+] Wasmtime-SIMD128 Cold-Start (q6_decoders_simd128.wasm, 3 Q6 decoders): 2811.8 us
+
+Execution Engine                  Time (ms)      Scan (MT/s)   Slowdown vs Native
+--------------------------------------------------------------------------
+Native C++ (-O3 -mavx2)           15.49+/-0.29    645.6         1.00x
+SPNED-AVX2 (Verified Zero-Copy)   16.04+/-0.23    623.3         1.04x
+Wasm-SIMD128 (AnyBlox View)       27.08+/-0.56    369.3         1.75x
+Wasm-SIMD128 (Full Copy)          32.11+/-0.20    311.4         2.07x
+Wasm-Scalar (Full Copy)           38.47+/-0.46    260.0         2.48x
+--------------------------------------------------------------------------
+[+] Exact Q6 Revenue Checksum = 85382522515
+
+=== Round 2A: Cascading Loop Fusion Ablation (10M Tuples, 5 Trials, CPU-0 Pinned) ===
+  Unfused Full-Column (40 MB Buffer):     742.2 +/- 30.8 MT/s (1.00x)
+  Unfused Morsel-Staged (16 KB L1 Tile):  1040.9 +/- 21.3 MT/s (1.40x)
+  Fused Single-Pass IR (0 B Register):    1683.4 +/- 27.2 MT/s (2.27x vs Full, 1.62x vs L1-Morsel)
+
+=== Round 2B: Concurrent SHA-256 Code-Cache vs. Uncached W^X TLB Shootdowns (Barrier-Isolated) ===
+Threads   SHA256 Cache Hit (us/morsel)Uncached W^X (us/morsel)  Speedup
+------------------------------------------------------------------------
+1         5.97                      38.52                     6.5x
+2         0.12                      177.81                    1441.5x
+
+=== Round 2C: Bit-Width Sensitivity Sweep (FOR+BitPack, 10M Tuples, CPU-0 Pinned, MT/s) ===
+BitWidth    Native(-O3)       SPNED-JIT         AnyBlox(NoCpOut)  Wasm-SIMD(Full)
+------------------------------------------------------------------------------------
+4-bit       957.0+/-15.9      1992.7+/-56.5     869.5+/-18.1      510.1+/-7.9
+8-bit       1776.4+/-26.2     1855.4+/-23.4     1335.1+/-41.5     592.8+/-77.2
+12-bit      492.2+/-4.6       1370.7+/-41.6     357.6+/-2.1       270.5+/-3.8
+16-bit      1646.3+/-68.6     1612.6+/-90.9     920.7+/-104.8     527.4+/-17.8
+24-bit      1225.7+/-26.4     1198.6+/-72.4     195.6+/-10.4      144.0+/-20.5
+
+=== Round 2D: Dictionary Size / Cache Hierarchy GDS Sweep (32-bit uint32_t Indices, 10M Tuples, MT/s) ===
+DictSize(Tier)    Native(-O3)       SPNED-SWGather    SPNED-HWGather    AnyBlox(NoCpOut)
+------------------------------------------------------------------------------------------
+256 (1KB, L1)     1247.8+/-26.0     1242.8+/-22.7     577.5+/-13.3      543.8+/-2.5
+4K (16KB, L1)     1243.9+/-26.6     1271.2+/-9.9      589.3+/-1.1       543.9+/-4.9
+64K (256KB, L2)   984.5+/-24.0      1000.3+/-6.5      584.0+/-4.2       451.7+/-90.1
+1M (4MB, L3/RAM)  257.2+/-10.6      265.9+/-7.0       230.0+/-5.4       196.9+/-5.1
+
+=== Round 2E: Predicate Selectivity Sweep (10M Tuples, CPU-0 Pinned, MT/s) ===
+Selectivity   Native(-O3)       SPNED-AVX2        SPNED-Scalar
+-------------------------------------------------------------------
+1%            1932.1+/-24.8     2161.7+/-48.0     957.9+/-56.2
+10%           2005.4+/-27.8     2307.4+/-25.5     573.2+/-7.1
+50%           1987.2+/-12.6     1974.7+/-373.4    864.3+/-9.2
+90%           2024.9+/-17.7     2332.4+/-47.7     1015.6+/-43.7
+
+=== Exp 3: Boundary Crossing, Batch Amortization & 16KB Morsel Breakdown (for_bp8, CPU-0 Pinned, Median-of-5) ===
+[+] Wasmtime-SIMD128 Module Compile (decoders_simd128.wasm): 3821.6 us
+
+Tuples    SPNED(ns)       WasmSIMD-Full(ns)   AnyBlox-View(ns)    SPNED(ns/t)     AnyBlox(ns/t)
+---------------------------------------------------------------------------------------------------
+0         3.36            135.35              135.69              3.362           135.694
+1         3.93            144.36              139.08              3.935           139.080
+16        5.15            146.81              143.12              0.322           8.945
+64        8.54            163.62              156.36              0.133           2.443
+256       27.07           235.03              214.06              0.106           0.836
+1024      113.35          517.43              459.79              0.111           0.449
+4096      409.47          1915.50             1439.23             0.100           0.351
+16384     1824.30         7584.76             5653.90             0.111           0.345
+65536     9079.71         35139.51            21905.98            0.139           0.334
+
+[Wasm-SIMD128 16KB Morsel Breakdown]: Empty-FFI=137.5 ns | Copy-In=74.8 ns | WasmSIMD-Exec=1189.9 ns | Copy-Out=177.5 ns
+
+=== Exp 4: Socket-Balanced Dual-Socket NUMA Scaling (FOR-8bit: 100M Tuples, 100MB->400MB) ===
+[+] Detected 2 logical CPUs (balanced physical-first order)
+Thrds   STREAM(GB/s)  Native(GB/s|MT/s) SPNED(GB/s|MT/s)  AnyBlox(GB/s|MT/s)  WasmFull(GB/s|MT/s)
+-----------------------------------------------------------------------------------------------------
+1       9.54          9.43 | 1886       9.19 | 1837       6.78 | 1356         3.17 | 635
+2       17.91         17.46 | 3491      18.01 | 3602      12.77 | 2553        6.09 | 1217
+
+=== COMPSAC Quantitative Comparison vs. PREVAIL eBPF Verifier ===
+[+] Compiled 4 columnar decoders to eBPF ELF (vldbj_ebpf_decoders.o):
+  3 spned_bp      00000088 0000000000000000 TEXT
+  4 spned_dict    00000098 0000000000000000 TEXT
+  5 spned_ree     00000150 0000000000000000 TEXT
+  6 spned_fsst    00000260 0000000000000000 TEXT
+[+] Running live PREVAIL (v0.2.6-140-g41f90283 at ubpf/external/ebpf-verifier/bin/prevail) on all 4 eBPF decoder sections:
+  Section spned_bp (17 BPF insns): FAIL: spned_bp/ebpf_for_bp (7.85 ms) | first_diag: 6: Invalid type (r4.type in {ctx, stack, packet, shared, socket, alloc_mem})
+  Section spned_dict (19 BPF insns): FAIL: spned_dict/ebpf_dict (7.45 ms) | first_diag: 6: Invalid type (r4.type in {ctx, stack, packet, shared, socket, alloc_mem})
+  Section spned_ree (42 BPF insns): FAIL: spned_ree/ebpf_ree (13.73 ms) | first_diag: 26: Invalid type (r3.type in {ctx, stack, packet, shared, socket, alloc_mem})
+  Section spned_fsst (76 BPF insns): FAIL: spned_fsst/ebpf_fsst (10.52 ms) | first_diag: 11: Invalid type (r7.type in {ctx, stack, packet, shared, socket, alloc_mem})
+
+=== COMPSAC Real DuckDB Integration (Authentic TPC-H dbgen SF=2, 11.998M Lineitem Rows) ===
+
+[Scenario A] Sorted TPC-H SF=2 (11.998M rows, 122K-row Zone Maps, Single-Thread DuckDB Q6)
+  Storage Footprint: Raw 4-Col=228.84 MB (3-Key Cols=137.31 MB) | SPNED 3-Key=22.90 MB (5.99x; +ext_cents uncomp=91.54 MB) | Parquet ZSTD=53.83 MB | Snappy=73.54 MB | Uncomp=106.04 MB
+Engine                                                Time (ms)  Eff. Scan (MT/s)
+---------------------------------------------------------------------------------
+DuckDB Native In-Memory Table (Zone Maps)                 13.03             920.8
+SPNED Verified Zero-Copy -> DuckDB Arrow Stream           18.95             633.0
+  (of which SPNED Decode-Only, 3 Cols)                     2.15            5592.4
+AnyBlox Wasm-SIMD128 View -> DuckDB Arrow Stream          20.51             585.1
+Wasm-SIMD128 Full Copy -> DuckDB Arrow Stream             24.45             490.7
+DuckDB Native Parquet (Uncompressed, 122K RG)             29.56             405.8
+DuckDB Native Parquet (Snappy, 122K RG)                   47.60             252.1
+DuckDB Native Parquet (ZSTD, 122K RG)                     82.45             145.5
+---------------------------------------------------------------------------------
+
+[Scenario B] Unsorted TPC-H SF=2 (Full 11.998M-Row Scan, Zero Pruning, Single-Thread DuckDB Q6)
+  Storage Footprint: SPNED 3-Key=45.77 MB (3.00x) | Parquet ZSTD=71.90 MB | Snappy=92.06 MB | Uncomp=124.55 MB
+Engine                                                Time (ms)       Scan (MT/s)
+---------------------------------------------------------------------------------
+DuckDB Native In-Memory Table (Full 12M Scan)             73.07             164.2
+SPNED Verified Zero-Copy -> DuckDB Arrow Stream           96.87             123.9
+  (of which SPNED Decode-Only, 3 Cols, 12M Rows)          15.81             758.8
+AnyBlox Wasm-SIMD128 View -> DuckDB Arrow Stream         114.67             104.6
+Wasm-SIMD128 Full Copy -> DuckDB Arrow Stream            130.42              92.0
+DuckDB Native Parquet (Uncompressed, Full 12M)           142.35              84.3
+DuckDB Native Parquet (Snappy, Full 12M)                 235.05              51.0
+DuckDB Native Parquet (ZSTD, Full 12M Scan)              437.20              27.4
+---------------------------------------------------------------------------------
+[+] Exact TPC-H SF=2 Q6 Revenue Checksum Verified Across All 14 Runs = 2460935814185

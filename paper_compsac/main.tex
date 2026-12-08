@@ -1,0 +1,936 @@
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{tabularx}
+\usepackage{listings}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.18}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc,patterns}
+\usepackage[hidelinks,pdfauthor={},pdftitle={},pdfsubject={},pdfkeywords={}]{hyperref}
+
+\input{metrics}
+
+\newtheorem{definition}{Definition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+
+\lstset{
+  basicstyle=\ttfamily\scriptsize,
+  keywordstyle=\color{blue!75!black}\bfseries,
+  emph={u8,u16,u32,u64,i32,i64,tmp},
+  emphstyle=\color{spnedblue!85!black}\bfseries,
+  keywords={decoder,buf,param,role,const,precond,in,for,do,if,then,else,return,store8,select},
+  morecomment=[l]{//},
+  commentstyle=\color{green!45!black}\itshape,
+  frame=single,
+  breaklines=true,
+  columns=fullflexible,
+  captionpos=b,
+  abovecaptionskip=2pt,
+  belowcaptionskip=2pt,
+  framextopmargin=2pt,
+  framexbottommargin=2pt,
+  aboveskip=3pt,
+  belowskip=3pt
+}
+
+\definecolor{spnedblue}{HTML}{1B5E9E}
+\definecolor{anybloxteal}{HTML}{2A9D8F}
+\definecolor{nativegreen}{HTML}{2B9348}
+\definecolor{wasmorange}{HTML}{E76F51}
+\definecolor{ebpfpurple}{HTML}{7B2CBF}
+
+\begin{document}
+
+\title{Decoupling Verifier Tractability from Storage-Plugin Expressiveness via Verified Domain-Specific Decoding}
+
+\author{\IEEEauthorblockN{Anonymous Author(s)}
+\IEEEauthorblockA{Paper under double-blind review}}
+
+\maketitle
+
+\begin{abstract}
+Modern analytical database engines increasingly decouple compute from cloud object storage, creating severe network bottlenecks that motivate user-defined lightweight encodings such as FSST, ALP, and BtrBlocks. Safely loading third-party decoder plugins across storage--compute boundaries poses a fundamental expressiveness--safety--performance trilemma: native shared libraries expose the engine to memory-corruption vulnerabilities, whereas general-purpose sandboxes (WebAssembly, eBPF) incur boundary-marshaling overhead, host-ISA semantic gaps, or conservative verifier instruction limits that choke vectorized inner loops. We present \textbf{SPNED}, a domain-specific framework that resolves this trilemma by replacing general-purpose bytecode verification with a Turing-incomplete declarative DSL ($\mathcal{L}_{\mathrm{DSL}}$) over flat typed buffers. An $O(|V|+|E|)$ absorbing-extremum interval verifier statically proves memory safety, termination, and immunity to two's-complement wrap-around bugs in microseconds, decoupling loop unrolling and hardware vectorization from verification complexity. The compiler lowers verified IR via cascading loop fusion and speculative-execution-aware native AVX2 code generation (mitigating Gather Data Sampling) directly over caller-owned host buffers into a lock-striped SHA-256 \texttt{W\textasciicircum{}X} code cache. On dual-socket Intel Xeon Silver 4316 servers and DuckDB TPC-H SF=2 integration, SPNED matches or beats \texttt{-O3} C++ on four of five decoder configurations (within $12.1\%$ on REE; up to \DecForGbSp\,GB/s on FOR+BitPack), incurs zero false acceptances across 30,000 fault-injected adversarial decoders, eliminates $2\times$ Wasm copy traffic under memory-bound multi-threading, and outperforms DuckDB Wasm-SIMD128 integration across sorted and unsorted scans.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Columnar Storage, Verified JIT Compilation, Abstract Interpretation, Data Decoders, DuckDB, SIMD, Side-Channel Mitigation
+\end{IEEEkeywords}
+
+\section{Introduction}\label{sec:intro}
+Cloud-native analytical database management systems (DBMSs) such as DuckDB~\cite{raasveldt2019duckdb,duckdb2025duckdb}, ClickHouse~\cite{schulze2024clickhouse}, Amazon Redshift~\cite{armenatzoglou2022amazon}, Apache Arrow DataFusion~\cite{lamb2024apache}, and Apache Arrow Flight systems~\cite{apache2023arrow,apache2025arrowflight} routinely execute high-throughput scans over disaggregated object storage. Because network and NVMe bandwidth lag multi-core compute growth, modern storage layers adopt specialized encodings—such as Frame-of-Reference bit-packing (FOR+BP)~\cite{afroozeh2023fastlanes}, Adaptive Lossless Floating-Point (ALP)~\cite{afroozeh2023alp}, Fast Static Symbol Table (FSST)~\cite{boncz2020fsst}, Run-End Encoding (REE), and composable cascades (BtrBlocks~\cite{kuschewski2023btrblocks})—achieving $3$--$10\times$ I/O reductions. Yet host query engines typically ship fixed format readers years behind archival storage evolution~\cite{prammer2025towards,gienieczko2025anyblox}.
+
+Enabling storage files or external plugins~\cite{snowflake2025external} to bundle self-describing decoder kernels resolves reader staleness, but exposes an acute \emph{expressiveness--safety--performance trilemma}:
+\begin{itemize}
+\item \textbf{P1 (Native Extension Unsafe Sharing).} Loading precompiled \texttt{.so} binaries~\cite{saur2022containerized} achieves native AVX2/SIMD speed and zero copy overhead, yet executes untrusted third-party pointer arithmetic directly in the DBMS address space, creating memory-corruption surfaces~\cite{sqlite2022cve,redhat2017cve}.
+\item \textbf{P2 (General-Purpose Sandbox Tax).} User-space WebAssembly (Wasm) runtimes~\cite{haas2017bringing,bytecode2019wasmtime} enforce 32-bit linear-memory Software Fault Isolation (SFI)~\cite{wahbe1993sfi} (pioneered for encodings by AnyBlox~\cite{gienieczko2025anyblox}), but double memory traffic when copying compressed chunks in and decoded batches out, cross FFI boundaries per batch ($\approx 90$\,ns empty call overhead), and lower fixed 128-bit SIMD via Cranelift~\cite{bytecode2016cranelift} without 256-bit host AVX2 or Gather Data Sampling policy control.
+\item \textbf{P3 (Low-Level Bytecode Verifier Fragility).} eBPF/uBPF engines~\cite{zhong2022xrp,gershuni2019simple} verify safety directly on machine-level registers, yet must symbolically explore unrolled loop paths and bit-level aliasing across lowered bytecode. This triggers path explosion on complex string decoders such as FSST and risks delicate two's-complement arithmetic/bitwise range bugs (e.g., CVE-2021-3490~\cite{paul2021cve}).
+\end{itemize}
+
+\textbf{Key Insight.} Query storage plugins do not require general-purpose control flow, dynamic heap allocation, or arbitrary pointer arithmetic: every physical columnar decoder maps bounded arrays through static affine strides, conditional dictionary lookups, or monotonically advancing run cursors. By capturing algorithms \emph{before} target lowering in a Turing-incomplete domain-specific language ($\mathcal{L}_{\mathrm{DSL}}$), SPNED moves soundness proofs onto structured SSA graphs ($7$--$20$ vertices), liberating backend vectorization from verifier state explosion while allowing verified native machine code to operate directly on caller-owned Arrow buffers.
+
+This paper makes four concrete contributions:
+\begin{enumerate}
+\item \textbf{Trilemma Formulation \& Threat Model (Section~\ref{sec:design}):} We characterize why SFI sandboxes and general bytecode verifiers structurally couple safety verification to data-path copies or state explosion, contrasting five plugin architectures under a concrete Trusted Computing Base (TCB).
+\item \textbf{Verified Decoding Semantics \& Soundness Proofs (Section~\ref{sec:formal}):} We define $\mathcal{L}_{\mathrm{DSL}}$ with absorbing-extremum ($\pm\Omega=2^{62}$) two's-complement interval arithmetic, prove spatial safety and termination (Lemma~\ref{lem:wrap}, Theorem~\ref{thm:sound}--\ref{thm:sep}) covering signed bitmasking, empty loops, non-affine REE resets, and branch narrowing, and audit 30,000 fault-injected plugins ($0$ false acceptances).
+\item \textbf{End-to-End Zero-Dependency Compiler \& Runtime (Section~\ref{sec:impl}):} We build a clean-room C++17 compiler (\texttt{include/spned/}) performing IR dependence analysis, cascading loop fusion, hardware-adaptive AVX2 code generation (selecting software gather vs.\ hardware \texttt{vpgatherdd} when Gather Data Sampling~\cite{moghimi2023downfall} mitigation is active, with an L1 micro-calibration fallback on virtualized hosts), and lock-striped SHA-256 \texttt{W\textasciicircum{}X} caching.
+\item \textbf{Comprehensive Systems \& DuckDB Evaluation (Section~\ref{sec:eval}):} Across five real decoders, TPC-H Q6, DuckDB SF=2 integration, microarchitectural sensitivity sweeps, boundary FFI anatomy, and dual-socket 64-thread NUMA bandwidth tests, SPNED matches or beats \texttt{-O3} C++ on four of five decoder configurations and end-to-end Q6 (\QeSpRatio$\times$ latency) while eliminating WebAssembly's $2\times$ copy penalty.
+\end{enumerate}
+
+\section{Background, Taxonomy, and Threat Model}\label{sec:design}
+
+\subsection{Design Space Comparison}
+Modern columnar engines combine vectorized execution~\cite{leis2014morsel,sichert2024efficient} or LLVM/Umbra compilation~\cite{neumann2020umbra,pedreira2023composable} with specialized physical encodings~\cite{afroozeh2023fastlanes,afroozeh2023alp,boncz2020fsst,kuschewski2023btrblocks}. Table~\ref{tab:taxonomy} and Figure~\ref{fig:arch} contrast five plugin execution paths. WebAssembly SFI~\cite{wahbe1993sfi} isolates memory inside a contiguous 32-bit heap, and AnyBlox~\cite{gienieczko2025anyblox} avoids outbound copies by exposing read-only guest slices. Yet incoming network/storage buffers still incur guest \texttt{memcpy}, portable Wasm SIMD128 caps vector width at 128 bits, and multi-threaded queries duplicate isolated stores. Conversely, eBPF verifiers like PREVAIL~\cite{gershuni2019simple} analyze lowered register programs; compiler unrolling destroys high-level algebraic invariants~\cite{sun2024finding,vishwanathan2023verifying}, causing latency spikes or false rejections. SPNED bridges Proof-Carrying Code~\cite{necula1997pcc} and Safe SFI~\cite{bosamiya2022provably} by verifying high-level declarative IR before lowering.
+
+\begin{table*}[t]
+\centering
+\caption{Taxonomy of Columnar Extension \& Plugin Sandboxing Architectures}
+\label{tab:taxonomy}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Architecture} & \textbf{Isolation Model} & \textbf{Data Path} & \textbf{Verifier / Sandbox} & \textbf{Vector ISA} & \textbf{Primary Bottleneck} \\
+\midrule
+Native \texttt{.so}~\cite{saur2022containerized} & None (Unsafe) & Zero-Copy & None & Host AVX2/512 & Arbitrary memory corruption~\cite{sqlite2022cve} \\
+eBPF / uBPF~\cite{gershuni2019simple} & Bytecode Verifier & Pointer-Checked & $O(\text{Paths})$ State & Scalar / 64b ALU & State explosion; no 256b SIMD~\cite{paul2021cve} \\
+Wasm Full-Copy~\cite{haas2017bringing} & 32b SFI Linear Mem & $2\times$ Memcpy & Dynamic + Guards & 128b Wasm SIMD & Linear-memory copy + FFI tax \\
+AnyBlox Wasm-View~\cite{gienieczko2025anyblox} & 32b SFI Linear Mem & Copy-In / Zero-Out & Dynamic + Guards & 128b Wasm SIMD & Copy-In + 128b ISA ceiling \\
+\textbf{SPNED (Ours)} & \textbf{Pre-Lowered $\mathcal{L}_{\mathrm{DSL}}$} & \textbf{True Zero-Copy} & \textbf{$O(|V|+|E|)$ Sound Intv.} & \textbf{Full Host AVX2} & \textbf{Requires DSL expression} \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\end{table*}
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+    node distance=0.28cm and 0.45cm,
+    box/.style={draw, rounded corners=2pt, minimum height=0.50cm, font=\scriptsize, align=center, inner sep=2.5pt},
+    arr/.style={-{Stealth[scale=0.85]}, thick}
+]
+% Lane 1: Wasm / AnyBlox
+\node[box, fill=wasmorange!12, minimum width=2.2cm] (w1) {Host Input Ptr\\[-1pt]\tiny Compressed Chunk};
+\node[box, fill=wasmorange!25, right=of w1, minimum width=2.15cm] (w2) {Linear Mem \texttt{memcpy}\\[-1pt]\tiny Copy-In Barrier};
+\node[box, fill=wasmorange!15, right=of w2, minimum width=2.15cm] (w3) {FFI + Wasm-SIMD128\\[-1pt]\tiny 32b Guarded Heap};
+\node[box, fill=wasmorange!25, right=of w3, minimum width=2.35cm] (w4) {View vs.\ Copy-Out\\[-1pt]\tiny Host Arrow Batch};
+\draw[arr, wasmorange!80!black] (w1) -- (w2);
+\draw[arr, wasmorange!80!black] (w2) -- (w3);
+\draw[arr, wasmorange!80!black] (w3) -- (w4);
+\node[anchor=west, font=\scriptsize\bfseries, text=wasmorange!80!black] at ([yshift=0.45cm]w1.west) {Lane 1: Wasmtime / AnyBlox (Runtime 32b SFI Boundary)};
+
+% Lane 2: eBPF / PREVAIL
+\node[box, fill=ebpfpurple!12, below=0.56cm of w1, minimum width=2.2cm] (e1) {Compiled eBPF ELF\\[-1pt]\tiny Fixed Unrolled C};
+\node[box, fill=ebpfpurple!20, right=of e1, minimum width=2.15cm] (e2) {Low-Level Verifier\\[-1pt]\tiny Path/Register Alias};
+\node[box, fill=ebpfpurple!12, right=of e2, minimum width=2.15cm] (e3) {uBPF JIT Emitter\\[-1pt]\tiny Scalar ALU Only};
+\node[box, fill=ebpfpurple!20, right=of e3, minimum width=2.35cm] (e4) {Verifier Bottleneck\\[-1pt]\tiny FSST State Explosion};
+\draw[arr, ebpfpurple!80!black] (e1) -- (e2);
+\draw[arr, ebpfpurple!80!black] (e2) -- (e3);
+\draw[arr, ebpfpurple!80!black] (e3) -- (e4);
+\node[anchor=west, font=\scriptsize\bfseries, text=ebpfpurple!80!black] at ([yshift=0.45cm]e1.west) {Lane 2: eBPF / PREVAIL (Post-Lowering Scalar Verification)};
+
+% Lane 3: SPNED
+\node[box, fill=spnedblue!12, below=0.56cm of e1, minimum width=2.2cm] (s1) {$\mathcal{L}_{\mathrm{DSL}}$ Declarative IR\\[-1pt]\tiny 7--20 Typed Vertices};
+\node[box, fill=spnedblue!25, right=of s1, minimum width=2.15cm] (s2) {Absorbing Verifier\\[-1pt]\tiny $O(|V|+|E|)$, 1.9--11.8\,$\mu$s};
+\node[box, fill=spnedblue!18, right=of s2, minimum width=2.15cm] (s3) {Fusion + GDS AVX2\\[-1pt]\tiny SW vs.\ HW Gather};
+\node[box, fill=nativegreen!20, right=of s3, minimum width=2.35cm] (s4) {SHA-256 \texttt{W\textasciicircum{}X} Cache\\[-1pt]\tiny True 0-Copy Direct Load};
+\draw[arr, spnedblue!85!black] (s1) -- (s2);
+\draw[arr, spnedblue!85!black] (s2) -- (s3);
+\draw[arr, spnedblue!85!black] (s3) -- (s4);
+\node[anchor=west, font=\scriptsize\bfseries, text=spnedblue!90!black] at ([yshift=0.45cm]s1.west) {Lane 3: SPNED (Pre-Lowered Sound Verification + Direct Host Execution)};
+\end{tikzpicture}
+\caption{Three-lane architectural comparison across spatial safety, boundary data movement, and SIMD expressiveness.}
+\label{fig:arch}
+\vspace{-4pt}
+\end{figure*}
+
+\subsection{Threat Model and Security Assumptions}
+SPNED targets single-process in-memory analytical execution where malformed or malicious storage files carry untrusted decoder plugins:
+\begin{itemize}
+\item \textbf{Untrusted Inputs.} Both the external decoder specification ($\mathcal{L}_{\mathrm{DSL}}$ text) and compressed columnar byte streams (indices, run-end headers, bit-packed words, symbol escapes) are treated as adversarial and potentially corrupted.
+\item \textbf{Trusted Computing Base (TCB).} The TCB consists of (i) the SPNED C++17 frontend parser, interval verifier, and x86-64 code emitter (audited at $3{,}676$ LoC in Table~\ref{tab:tcb}, of which $1{,}728$ LoC form the parser and safety verifier), (ii) the host DBMS \texttt{BufferContract} instantiator supplying exact allocated capacities $C(B_k)$ and validated parameter ranges $I(p)$, and (iii) the OS virtual memory subsystem enforcing \texttt{W\textasciicircum{}X} page permissions via \texttt{mprotect}.
+\item \textbf{Security Guarantees \& Scope.} Verified plugins are statically guaranteed to terminate within finite steps and never dereference memory outside $[0, C(B_k)-w]$ on any caller-owned buffer. Timing/hardware side channels orthogonal to data-dependent gather leakage (addressed via Algorithm~\ref{alg:codegen} against GDS~\cite{moghimi2023downfall}) and denial-of-service from maliciously slow host I/O are out of scope.
+\end{itemize}
+
+\section{Language Semantics and Formal Verification}\label{sec:formal}
+
+\subsection{Syntax of \texorpdfstring{$\mathcal{L}_{\mathrm{DSL}}$}{L\_DSL}}
+$\mathcal{L}_{\mathrm{DSL}}$ deliberately forbids \texttt{while} loops, arbitrary jumps, recursion, dynamic heap allocation, and raw pointer arithmetic. A decoder operates exclusively on named flat typed buffers $B_k \in \mathcal{B}$ carrying query-scoped element capacities $C(B_k) \in \mathbb{N}$, plus integer parameters $p \in \mathcal{P}$ with validated precondition intervals $I(p) = [p_{\min}, p_{\max}]$:
+{\footnotesize
+\begin{align*}
+D &::= \texttt{decoder } id(\overline{A})\ [\texttt{-> } T]\ \{ \Delta^*\ S^* \} \\
+A &::= \texttt{buf } b\texttt{:} T \mid \texttt{param } p\texttt{:} T \\
+\Delta &::= \texttt{buf } b\texttt{:} T\ [\texttt{role tmp}]\texttt{;} \mid \texttt{const } id \texttt{=} n\texttt{;} \\
+       &\quad \mid \texttt{precond } b\ \texttt{in}\ [c, B_{\mathrm{hi}}]\texttt{;} \\
+S &::= x \leftarrow E\texttt{;} \mid B[E] \leftarrow E\texttt{;} \mid \texttt{store8}(B, E, E)\texttt{;} \mid \texttt{return } E\texttt{;} \\
+  &\quad \mid \texttt{for } i\ \texttt{in}\ [E, E)\ \texttt{do}\ \{ S^* \} \\
+  &\quad \mid \texttt{if } C\ \texttt{then}\ \{ S^* \}\ [\texttt{else}\ \{ S^* \}] \\
+E &::= c \mid x \mid B[E] \mid E \oplus E \mid \texttt{select}(C, E_1, E_0)
+\end{align*}}
+where $T \in \{\texttt{u8,u16,u32,u64,i32,i64}\}$, $B_{\mathrm{hi}} \in \{c, b\_\texttt{cap}\}$, comparisons $C$ evaluate $\{<,\le,>,\ge,==,!=\}$, and $\oplus \in \{+, -, *, \&, |, \text{\textasciicircum}, \ll, \texttt{>>}, \texttt{>>>}\}$ explicitly separates signed arithmetic right shift (\texttt{>>}) from unsigned logical right shift (\texttt{>>>}). Every variable updated inside a \texttt{for} loop must be an immutable SSA temporary, a monotonic cursor increment ($x \leftarrow x + k$ with verified non-negative bounded $k$), or a bounded chunk reset ($x \leftarrow \texttt{ends}[r]$ in REE) constrained by \texttt{precond ends in [0, out\_cap]}. Listing~\ref{lst:fsst} presents the verbatim executable \texttt{dsl/fsst.dsl} kernel compiled by SPNED.
+
+\begin{lstlisting}[caption={Executable \texttt{dsl/fsst.dsl} kernel with guarded lookahead and \texttt{store8}.},label={lst:fsst}]
+decoder fsst(buf in: u8, param in_len: i64,
+    buf sym_tab: u64, buf sym_len: u8, buf out: u8) -> i64 {
+  precond sym_len in [1, 8];
+  o <- 0;
+  for i in [0, in_len) do {
+    code <- in[i] & 0xFF;
+    if code == 255 then {
+      if i + 1 < in_len then {
+        esc <- in[i + 1];
+        out[o] <- esc;
+        o <- o + 1;
+        i <- i + 1;
+      }
+    } else {
+      sym <- sym_tab[code];
+      store8(out, o, sym);
+      slen <- sym_len[code];
+      o <- o + slen;
+    }
+  }
+  return o;
+}
+\end{lstlisting}
+
+\subsection{Absorbing-Extremum Sound Interval Lattice}\label{sec:lattice}
+Conventional bytecode verifiers track two's-complement intervals modulo $2^{64}$, creating delicate inconsistencies when signed wraps interact with bitwise masking—a vulnerability class exemplified by CVE-2021-3490~\cite{paul2021cve}. SPNED defines an abstract domain $\mathcal{D}^\sharp = \{\bot\} \cup \{[l, u] \mid l \in \{-\infty\} \cup [-\Omega, \Omega], u \in [-\Omega, \Omega] \cup \{+\infty\}\}$ backed by 128-bit host integers with an explicit absorbing extremum $\Omega = 2^{62} \ll 2^{63}-1$.
+
+\begin{table}[t]
+\centering
+\caption{Sound Abstract Transfer Semantics ($\Omega = 2^{62}$, $P = \{l_x l_y, l_x u_y, u_x l_y, u_x u_y\}$)}
+\label{tab:transfer}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{ll}
+\toprule
+\textbf{Operation} & \textbf{Abstract Domain Rule ($I_x=[l_x,u_x]$, $I_y=[l_y,u_y]$)} \\
+\midrule
+$\mathsf{Norm}([l,u])$ & If $l \le -\Omega \lor u \ge \Omega \implies \top$; else $[l,u]$ \\
+$-^\sharp I_x$ & Swap flags \& bounds: $[-u_x, -l_x]$ ($\pm\infty$ swapped) \\
+$I_x +^\sharp I_y$ & $\top$ if $\neg\mathsf{fin}(I_x) \lor \neg\mathsf{fin}(I_y)$; else $\mathsf{Norm}([l_x+l_y, u_x+u_y])$ \\
+$I_x -^\sharp I_y$ & Computed soundly via $I_x +^\sharp (-^\sharp I_y)$ \\
+$I_x \times^\sharp I_y$ & $\top$ if $\neg\mathsf{fin}(I_x) \lor \neg\mathsf{fin}(I_y)$; else $\mathsf{Norm}([\min P, \max P])$ \\
+\multirow{2}{*}{$I_x \mathbin{\&^\sharp} m$} & If $m < 0 \implies \top$; if $m \ge 0 \land l_x \ge 0 \implies [0, \min(u_x, m)]$; \\
+ & If $m \ge 0 \land (l_x < 0 \lor l_x = -\infty) \implies [0, m]$ (clears high bits) \\
+$I_x \mathbin{|^\sharp / \oplus^\sharp} I_y$ & If $\mathsf{fin} \land l_x, l_y \ge 0 \implies [0, 2^{\lceil \log_2(\max(u_x,u_y)+1)\rceil}-1]$; else $\top$ \\
+$I_x \ll^\sharp I_s$ & If $\mathsf{fin} \land 0 \le l_s \le u_s \le 63 \implies \mathsf{Norm}([\min_{b,s} b\cdot 2^s, \max_{b,s} b\cdot 2^s])$; else $\top$ \\
+$I_x \gg_a^\sharp I_s$ & If $\mathsf{fin} \land 0 \le l_s \le u_s \le 63 \implies \mathsf{Norm}(\mathsf{ashr}(I_x, I_s))$; else $\top$ \\
+$I_x \gg_u^\sharp I_s$ & If $\mathsf{fin} \land l_x \ge 0 \land 0 \le l_s \le u_s \le 63 \implies [l_x \gg u_s, u_x \gg l_s]$; else $\top$ \\
+$\mathsf{Branch}(x < y)$ & If $\mathsf{fin}(I_x, I_y)$: True $I_x \sqcap [-\infty, u_y - 1]$; False $I_x \sqcap [l_y, +\infty]$ \\
+$\mathsf{Loop}(i \in [e_0, e_1))$ & Empty ($u_{e_1} \le l_{e_0}$): skip; Else $i \in [l_{e_0}, u_{e_1}-1]$, affine/reset \\
+$\mathsf{Reset}(x \leftarrow B[r])$ & Soundly binds pre-validated header invariant $I_{\text{hdr}}(B)$ \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\end{table}
+
+Table~\ref{tab:transfer} guarantees three critical soundness invariants implemented identically in \texttt{include/spned/interval.hpp}:
+\begin{enumerate}
+\item \textbf{Two's-Complement Bitmask Soundness.} Naive interval masking incorrectly evaluates $[-1, 5] \mathbin{\&} \texttt{0xFF}$ to $[0, 5]$ (while concretely \texttt{(-1) \& 0xFF = 255}). When $l_x < 0$ with non-negative $m \ge 0$, clearing higher sign bits yields $[0, m]$, whereas non-negative inputs refine tightly to $[0, \min(u_x, m)]$.
+\item \textbf{Signed vs.\ Logical Shift Separation.} Logical right shift ($\gg_u$) rejects any operand with $l_x < 0$ by widening to $\top$, stopping negative high bits shifted into indices from passing bounds checks.
+\item \textbf{Absorbing Extremum Non-Reversibility.} Once an index exceeds $\pm\Omega$ or shifts $\ge 64$, it absorbs permanently into $\top$; downstream arithmetic or shift operations cannot fold $\top$ back below buffer capacity $C(B_k)$ (only explicit non-negative bitmasks $m < C(B_k)$ soundly re-bound arbitrary bit patterns into $[0, m]$).
+\end{enumerate}
+
+\subsection{Spatial Verification, Soundness Proofs, and Worked Trace}
+
+\begin{lemma}[Bounded Exactness in $\mathbb{Z}_{64}$]\label{lem:wrap}
+For every evaluation trace whose checked spatial index interval satisfies $-\Omega < l \le u < \Omega$, intermediate integer arithmetic yields exact mathematical values matching 64-bit two's-complement execution without signed overflow or wrap-around.
+\end{lemma}
+\begin{proof}
+By Table~\ref{tab:transfer}, all sums, subtractions, products, and bounded shifts execute in 128-bit signed arithmetic, promoting any bound reaching $|\Omega| = 2^{62} \ll 2^{63}-1$ into absorbing $\top$. Once non-finite, neither $+^\sharp$, $-^\sharp$, nor $\times^\sharp$ maps $\top$ back to finite space, keeping non-bitwise ancestors strictly inside $(-2^{63}, 2^{63}-1)$ where $\mathbb{Z}$ and $\mathbb{Z}_{64}$ coincide. For bitwise conjunction $x \mathbin{\&} m$ with $m \ge 0$, bit $63$ of $m$ is zero in two's complement, so even negative $x$ (such as $(-1)_{64}$) has all sign bits above $\lfloor \log_2 m \rfloor$ cleared, guaranteeing $0 \le (x \mathbin{\&}_{64} m) \le m$ when $l_x < 0$ and $[0, \min(u_x, m)]$ when $l_x \ge 0$. Similarly, $\gg_u^\sharp$ widens to $\top$ whenever $l_x < 0$, $\gg_a^\sharp$ preserves sign while shrinking magnitude strictly inside $(-\Omega, \Omega)$, and $|^\sharp/\oplus^\sharp$ accept only non-negative finite operands whose bit-width closure remains bounded below $\Omega$. Hence every expression verified finite within $[0, C(B)-w]$ preserves sound over-approximation over 64-bit hardware execution, while pure data payloads remain unconstrained so long as they never flow into memory addresses.
+\end{proof}
+
+\begin{algorithm}[t]
+\caption{SPNED $O(|V|+|E|)$ Sound Verifier}
+\label{alg:verify}
+\small
+\begin{algorithmic}[1]
+\REQUIRE Kernel $K=(V, E)$, contract $\mathcal{C} = (C(B_k), I_{\text{hdr}}, I(p))$
+\STATE Verify DAG structure: reject unstructured backward jumps and non-affine recurrences ($x \leftarrow x * k$).
+\FOR{statement $s \in \text{TopologicalOrder}(K)$}
+  \IF{$s$ is $\texttt{for } i \in [E_0, E_1)\ \texttt{do}\ \{\text{body}\}$}
+    \STATE Evaluate $I(E_0), I(E_1)$; if $u_{E_1} \le l_{E_0}$, \textbf{continue} (empty loop safe).
+    \STATE Set $I(i) \leftarrow [l_{E_0}, u_{E_1} - 1]$, $K \leftarrow u_{E_1} - l_{E_0}$ (if non-finite, \textbf{return REJECT}).
+    \STATE Probe mutated carried variables at $\top$ to summarize affine steps ($I(x) + K\cdot[\min(0, l_\delta), \max(0, u_\delta)]$) or header resets ($I(x) \sqcup I_{\text{hdr}}$), rejecting inner-loop induction mutations.
+    \IF{any cursor violates $\text{monotone} \lor \text{hdr-bounded}$}
+      \STATE \textbf{return REJECT}
+    \ENDIF
+  \ELSIF{$s$ is $\texttt{if } C\ \texttt{then}\ \{B_T\}\ [\texttt{else } \{B_F\}]$ (for $a < b$)}
+    \STATE Verify $B_T$ under $\mathcal{E} \sqcap \{a \le u_b - 1\}$ and $B_F$ under $\mathcal{E} \sqcap \{a \ge l_b\}$; join common paths while widening one-sided branch-only locals to $\top$.
+  \ELSIF{$s$ is access $B_k[\text{idx}]$ of width $w$ elements (\texttt{store8}: $8$\,B)}
+    \STATE Compute $I(\text{idx})$; test $\mathsf{fin}(I(\text{idx})) \land l_{\text{idx}} \ge 0 \land u_{\text{idx}} + w \le C(B_k)$.
+    \IF{check fails}
+      \STATE \textbf{return REJECT}
+    \ENDIF
+  \ENDIF
+\ENDFOR
+\STATE \textbf{return ACCEPT}
+\end{algorithmic}
+\end{algorithm}
+
+\begin{theorem}[Soundness \& Linear Verification Complexity]\label{thm:sound}
+Algorithm~\ref{alg:verify} executes in $O(|V|+|E|)$ time. If it returns \textup{\textsc{Accept}} on $(K, \mathcal{C})$, then for every host input honoring $\mathcal{C}$, execution terminates within $O(\sum u_n)$ steps with zero out-of-bounds reads or writes.
+\end{theorem}
+\begin{proof}
+Each SSA node is visited once in topological order~\cite{cousot1977abstract} without unrolling loop trips. Probing mutated loop-carried variables at $\top$ during body summarization rejects coupled quadratic and aliased recurrences, monotonic induction updates are enforced across nested loops via $K \cdot [\min(0, l_\delta), \max(0, u_\delta)]$, and non-affine REE resets bind pre-checked header bounds ($0 \le \texttt{ends}[r] \le C(\texttt{out})$) validated at chunk load time. Branch refinement intersects path conditions into $I(i)$ (e.g., narrowing \texttt{in[i+1]}) while widening uninitialized one-sided branch locals to $\top$. Combining Lemma~\ref{lem:wrap} with $l_{\text{idx}} \ge 0 \land u_{\text{idx}} + w \le C(B_k)$ proves spatial safety, while finite loop bounds guarantee termination.
+\end{proof}
+
+\textbf{Worked Verification Trace (FSST \& REE).} In Listing~\ref{lst:fsst} (\texttt{dsl/fsst.dsl}), suppose \texttt{in\_len} $\in [0, L]$. Upon entering the loop, \texttt{i} $\in [0, L-1]$, making \texttt{in[i]} valid since $[0, L-1] \subseteq [0, L-1]$, while \texttt{code <- in[i] \& 0xFF} narrows $I(\texttt{code})=[0, 255]$ for \texttt{sym\_tab[code]} and \texttt{sym\_len[code]}. Inside the escape branch, \texttt{if i + 1 < in\_len then} intersects $I(\texttt{i})$ with $[-\infty, L-2]$, yielding $I(\texttt{i}+1) \subseteq [1, L-1] \subseteq [0, L-1]$ (removing the guard leaves $I(\texttt{i}+1)=[1, L]$ and triggers rejection). On the hot write path, \texttt{precond sym\_len in [1, 8]} bounds \texttt{slen} $\in [1, 8]$ so post-loop accumulation yields $I(\texttt{o}) \subseteq [0, 8L]$ preceding the last \texttt{store8(out, o, sym)} call, requiring the caller contract to allocate $C(\texttt{out}) \ge 8L + 8$ (+8\,B speculative tail slack). Similarly, in \texttt{dsl/ree.dsl}, \texttt{precond ends in [0, out\_cap]} binds \texttt{end\_pos} $\in [0, C(\texttt{out})]$ for chunk-validated headers, enabling fast SIMD fill inside \texttt{for p in [pos, end\_pos) do} with zero inner bounds checks.
+
+\begin{theorem}[Architectural Separation of Wasm vs.\ Host Isolation]\label{thm:sep}
+Under any single-process SFI sandbox enforcing a disjoint guest heap $M_{\text{guest}}$ separate from caller buffers $M_{\text{host}}$, ingesting compressed columns ($S_{\text{in}}$) imposes unavoidable $\Omega(S_{\text{in}})$ boundary copy traffic even when output views are shared~\cite{gienieczko2025anyblox}; verifying pre-lowered IR directly over $M_{\text{host}}$ eliminates all boundary copies while preserving spatial isolation.
+\end{theorem}
+\begin{proof}
+Let host sustained memory bandwidth be $B_{\max}$ (e.g., \texttt{STREAM} Triad). A zero-copy native or SPNED decoder moves $S_{\text{in}} + S_{\text{out}}$ bytes across the DRAM/LLC bus per decoded batch, upper-bounding useful decoded rate at $R_{\text{zero}} \le B_{\max} \cdot \frac{S_{\text{out}}}{S_{\text{in}}+S_{\text{out}}}$. Under AnyBlox-style SFI view sharing, compressed inputs $S_{\text{in}}$ are read from host memory, written into $M_{\text{guest}}$, and re-read for decoding before writing $S_{\text{out}}$, incurring $3 S_{\text{in}} + S_{\text{out}}$ bus traffic (while Full-Copy adds $2 S_{\text{out}}$ copy-out traffic for $3 S_{\text{in}} + 3 S_{\text{out}}$). Thus even for zero-copy view outputs, bus saturation caps effective throughput below SPNED whenever decompression becomes memory-bound.
+\end{proof}
+
+\section{SPNED Compiler and Runtime Design}\label{sec:impl}
+
+Our standalone C++17 implementation in \texttt{include/spned/} builds the entire frontend, interval verifier, optimizer, native x86-64/AVX2 backend, hardware probe, and concurrent cache in \textbf{$3{,}676$ lines} of header-only code (Table~\ref{tab:tcb}) with zero LLVM or third-party dependencies, executing all 12 benchmarked kernels (Table~\ref{tab:corpus}); crucially, only \textbf{$1{,}728$ LoC} (\texttt{interval.hpp} and \texttt{dsl\_ir.hpp}) implement the parser and soundness verifier.
+
+\begin{table}[t]
+\centering
+\caption{Audited C++17 Header Breakdown (\texttt{include/spned/*.hpp})}
+\label{tab:tcb}
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{lrl}
+\toprule
+\textbf{Header Module} & \textbf{LoC} & \textbf{TCB Responsibility} \\
+\midrule
+\texttt{interval.hpp} & 235 & 128-bit $\pm\Omega$ sound lattice \& bitmask/shift rules \\
+\texttt{dsl\_ir.hpp} & 1,493 & Lexer, parser, SSA IR, fusion \& linear prover \\
+\texttt{x64\_assembler.hpp} & 1,475 & System V AMD64 \& VEX AVX2 native emitter \\
+\texttt{code\_cache.hpp} & 197 & 64-shard striped SHA-256 \& \texttt{W\textasciicircum{}X} cache \\
+\texttt{spned\_compiler.hpp} & 173 & Compilation pipeline \& policy orchestrator \\
+\texttt{cpu\_features.hpp} & 103 & CPUID, sysfs GDS \& L1 gather calibration \\
+\midrule
+\textbf{Total / Verifier Core} & \textbf{3,676} & \textbf{Verification core: 1,728 LoC (47.0\%)} \\
+\bottomrule
+\end{tabular}
+\vspace{-4pt}
+\end{table}
+
+\subsection{Parser, SSA IR, and Cascading Loop Fusion}
+The compiler lexes and parses $\mathcal{L}_{\mathrm{DSL}}$ into typed SSA IR (\texttt{dsl\_ir.hpp}), tracking CFG block and edge counts $(|V|, |E|)$. Next, \texttt{fuse\_cascaded\_loops} optimizes cascaded schemas such as Dictionary followed by Frame-of-Reference (Listing~\ref{lst:fusion}): whenever producer loop $L_1$ populates an intermediate buffer \texttt{tmp[]} (\texttt{role tmp}) read strictly element-wise at index $i$ by consumer loop $L_2$ with no downstream readers or alias writes, SPNED substitutes \texttt{dict[in[i] \& 0xFF]} directly into $L_2$, eliding \texttt{tmp[]} and executing a single register-resident loop. Dependence analysis concurrently marks affine vectorizable loops vs.\ scalar prefix-dependent streams (FSST).
+
+\begin{lstlisting}[float=t,caption={Executable \texttt{fused\_dict\_for.dsl} single-pass fusion.},label={lst:fusion}]
+decoder fused_dict_for(buf in: u8, buf dict: i32,
+    buf out: i32, param n: i64, param base: i32) {
+  buf tmp: i32 role tmp;
+  for i in [0, n) do {
+    s <- in[i] & 0xFF;
+    tmp[i] <- dict[s];
+  }
+  for i in [0, n) do {
+    out[i] <- tmp[i] + base;
+  }
+} // Fused IR: out[i] <- dict[in[i] & 0xFF] + base
+\end{lstlisting}
+
+\begin{table}[t]
+\centering
+\caption{Supported SPNED Kernel Corpus (\texttt{dsl/*.dsl})}
+\label{tab:corpus}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llll}
+\toprule
+\textbf{Kernel Group} & \textbf{Kernels} & \textbf{Dependence} & \textbf{Codegen Target / Optimization} \\
+\midrule
+FOR+BitPack & \texttt{for\_bp\{4,8,12,16,24\}} & Affine SIMD & 256b AVX2 \texttt{ymm} unpack + exact tail \\
+Dictionary & \texttt{dict\_u8}, \texttt{dict\_u32} & Indirect Lookup & SWGather (\texttt{vpinsrd}) vs.\ \texttt{vpgatherdd} \\
+Run-End & \texttt{ree} & Header-Reset & 8/4-wide \texttt{vpbroadcastd} fill \\
+FSST String & \texttt{fsst} & Scalar Prefix & Branch-narrowed $+8$\,B padded GPR \\
+Fusion & \texttt{fused\_dict\_for} & Affine SIMD & 2$\to$1 loop pass, $0$\,B temp buffer \\
+Scan / Expr & \texttt{filter\_sel}, \texttt{transform\_vec} & Vector / Reduc. & \texttt{vpcmpgtd}/\texttt{vpmovmskb}; AST emit \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\end{table}
+
+\subsection{Adaptive \texttt{X64Asm} Code Generation \& GDS Defense}
+After Algorithm~\ref{alg:verify} succeeds, \texttt{CodeGenerator::emit} generates native System V AMD64 machine code directly into memory via our minimal assembler (\texttt{x64\_assembler.hpp}), encoding caller-saved GPR instructions, \texttt{rel32} branches, and 3-byte VEX AVX2 instructions. Arguments map directly onto ABI registers (\texttt{rdi}, \texttt{rsi}, \texttt{rdx}, \texttt{rcx}, \texttt{r8}, \texttt{r9}) pointing straight to host DuckDB/Arrow arrays governed by the verified \texttt{BufferContract}.
+
+\begin{algorithm}[t]
+\caption{Hardware-Adaptive GDS-Aware Code Emission}
+\label{alg:codegen}
+\small
+\begin{algorithmic}[1]
+\REQUIRE Verified IR $K$, runtime CPUID + GDS detection state
+\IF{\texttt{dependence == scalar} (e.g., FSST)}
+  \STATE Emit unrolled scalar GPR decoder preserving $+8$\,B store.
+\ELSIF{\texttt{pattern == BitPack\_W} ($W \in \{4, 8, 12, 16, 24\}$)}
+  \STATE Emit 256-bit \texttt{ymm} unpacker (\texttt{vpmovzx} / \texttt{vpsrlvd} + \texttt{vpand} + \texttt{vpaddd}) + exact scalar cleanup loop.
+\ELSIF{\texttt{pattern == DictLookup}}
+  \STATE Check sysfs \texttt{gather\_data\_sampling} and run 1-time L1 \texttt{vpgatherdd} vs.\ SW micro-calibration (\texttt{slow\_hw\_gather}).
+  \IF{Mitigation active $\land$ \texttt{policy != ForceHW}}
+    \STATE Emit scalar-indexed AVX2 \textbf{Software Gather} (GPR index load + \texttt{vmovd}/\texttt{vpinsrd} from \texttt{dict} + \texttt{vmovdqu}).
+  \ELSE
+    \STATE Emit native AVX2 \texttt{vpgatherdd} hardware gather.
+  \ENDIF
+\ENDIF
+\STATE Bind \texttt{rel32} branch targets; write executable buffer.
+\end{algorithmic}
+\end{algorithm}
+
+On modern Intel CPUs, microcode mitigations for Gather Data Sampling (GDS / Downfall~\cite{moghimi2023downfall}, CVE-2022-40982) serialize \texttt{vpgatherdd} in hardware, cutting throughput by $\sim 3\times$. Because our verifier already proved all dictionary lookups safe, Algorithm~\ref{alg:codegen} dynamically selects scalar-indexed AVX2 vector assembly without changing user schemas or safety checks—and automatically triggers an internal L1 micro-calibration probe on virtualized VMs that mask guest sysfs vulnerability flags.
+
+\subsection{Concurrent SHA-256 \texttt{W\textasciicircum{}X} Code Cache}
+Calling \texttt{mmap} + \texttt{mprotect(PROT\_EXEC)} per query morsel forces cross-core OS TLB IPI shootdowns. \texttt{code\_cache.hpp} computes an inline FIPS 180-4 SHA-256 digest over a length-prefixed canonical serialization of (\texttt{DSL\_Text}, sorted \texttt{BufferContract}, \texttt{SimdPolicy}, \texttt{GatherPolicy}) and indexes a 64-shard cache-line-aligned lock-striped \texttt{std::shared\_mutex} hash table. Because contracts explicitly carry verified element capacities and range bounds, partitions sharing identical structural shapes hit the same immutable \texttt{R-X} page via shared reader locks in nanoseconds, while mismatched contracts hash distinctly to preserve isolation with zero stale code reuse.
+
+\section{Experimental Evaluation}\label{sec:eval}
+
+\subsection{Experimental Setup and Fairness Disclosures}\label{sec:setup}
+Primary hardware experiments were conducted on a server equipped with \textbf{\MetricCpuModel} (Ice Lake-SP, 20 cores/socket, 1.9\,MiB L1d, 50\,MiB L2, 60\,MiB L3, 503\,GiB DDR4, Ubuntu Linux 5.15.0, \texttt{g++ 11.4.0 -O3 -mavx2}, \texttt{clang} Wasm/BPF toolchains, Wasmtime v14.0.4~\cite{bytecode2019wasmtime}, and uBPF). Because host \texttt{gather\_data\_sampling} mitigation is enabled on the Xeon test server, we explicitly evaluate both adaptive SW Gather and unmitigated HW Gather. Every decoder and query run uses CPU pinning, 5 trials with $\mu \pm \sigma$ variance reporting, and strict bit-exact checksum parity. Complete full-stack KVM artifact verification (\texttt{results/vm\_full\_e2e.log}, 2-vCPU KVM, \texttt{g++ 13.3.0}) additionally executed the 60,000-trial fault-injected verifier suite, 16-case red-team harness, 10,000-program differential soundness fuzzer, live Wasmtime v14.0.4, PREVAIL eBPF verifier, 4-decoder uBPF JIT, and DuckDB 2.0.1 SF=2 across Uncompressed, Snappy, and ZSTD Parquet codecs, and is explicitly demarcated wherever cited.
+
+\subsection{Real Columnar Decoders (Microbenchmark)}
+Table~\ref{tab:decoders} and Figure~\ref{fig:decoders} compare five authentic storage decoders over 10M elements ($40$\,MB raw integer arrays / compressed FSST text):
+\begin{itemize}
+\item \textbf{FOR+BitPack (8-bit):} SPNED achieves \textbf{\DecForSp\,MT/s} (\textbf{\DecForGbSp\,GB/s}), outperforming \texttt{g++ -O3} (\DecForNat\,MT/s) due to direct 256-bit \texttt{vpmovzxbd}+\texttt{vpaddd} scheduling and leading AnyBlox Wasm-SIMD128 No-Copy-Out (\DecForAb\,MT/s) and Wasm-SIMD128 Full-Copy (\DecForWf\,MT/s).
+\item \textbf{Dictionary (HW vs.\ SW Gather):} Emitting hardware \texttt{vpgatherdd} suffers GDS serialization (\DecHwgSp\,MT/s); Algorithm~\ref{alg:codegen}'s adaptive SW Gather recovers \textbf{\DecSwgSp\,MT/s} (\DecSwgGbSp\,GB/s), beating Native GCC (\DecSwgNat\,MT/s) and AnyBlox (\DecSwgAb\,MT/s).
+\item \textbf{Run-End Encoding (REE):} SPNED's 8/4-wide \texttt{vpbroadcastd} emitter reaches \DecReeSp\,MT/s (\DecReeGbSp\,GB/s), $1.28\times$ faster than AnyBlox (\DecReeAb\,MT/s) and within $12.1\%$ of GCC \texttt{-O3} (\DecReeNat\,MT/s), whose native run-boundary unrolling holds a slight scalar edge.
+\item \textbf{FSST Strings:} SPNED runs at \textbf{\DecFsstSp\,MB/s} (\DecFsstGbSp\,GB/s), exceeding Native \texttt{-O3} (\DecFsstNat\,MB/s) and doubling AnyBlox (\DecFsstAb\,MB/s), since variable escape branches gain zero speedup from Wasm 128-bit lanes while still incurring boundary copy checks.
+\end{itemize}
+Live 4-decoder uBPF-JIT scalar validation on KVM confirms SPNED's 256-bit SIMD and zero-chunk advantage, outperforming uBPF-JIT by $3.85\times$ on FOR+BP ($1{,}880.9$ vs.\ $488.1$\,MT/s), $2.66\times$ on Dict-SWG ($1{,}615.4$ vs.\ $606.9$\,MT/s), $3.22\times$ on REE ($1{,}382.2$ vs.\ $428.7$\,MT/s), and $3.50\times$ on FSST ($2{,}543.8$ vs.\ $726.8$\,MB/s); on unmitigated hardware gather (\texttt{vpgatherdd}), SPNED attains $534.4$\,MT/s vs.\ $569.8$\,MT/s for Native \texttt{-O3}.
+
+\begin{table}[t]
+\centering
+\caption{Single-Core Decoder Throughput (10M Rows; Xeon Silver 4316; Unified GB/s)}
+\label{tab:decoders}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Decoder} & \textbf{Native-\texttt{O3}} & \textbf{SPNED-JIT} & \textbf{AnyBlox} & \textbf{WasmSIMD} & \textbf{WasmSca} \\
+\midrule
+FOR+BP (MT/s) & \DecForNat & \textbf{\DecForSp} & \DecForAb & \DecForWf & \DecForWs \\
+\quad (GB/s) & \DecForGbNat & \textbf{\DecForGbSp} & \DecForGbAb & \DecForGbWf & \DecForGbWs \\
+Dict-HWG (MT/s) & \DecHwgNat & \DecHwgSp & --- & --- & --- \\
+Dict-SWG (MT/s) & \DecSwgNat & \textbf{\DecSwgSp} & \DecSwgAb & \DecSwgWf & \DecSwgWs \\
+\quad (GB/s) & \DecSwgGbNat & \textbf{\DecSwgGbSp} & \DecSwgGbAb & \DecSwgGbWf & \DecSwgGbWs \\
+REE (MT/s) & \textbf{\DecReeNat} & \DecReeSp & \DecReeAb & \DecReeWf & \DecReeWs \\
+\quad (GB/s) & \textbf{\DecReeGbNat} & \DecReeGbSp & \DecReeGbAb & \DecReeGbWf & \DecReeGbWs \\
+FSST (MB/s) & \DecFsstNat & \textbf{\DecFsstSp} & \DecFsstAb & \DecFsstWf & \DecFsstWs \\
+\quad (GB/s) & \DecFsstGbNat & \textbf{\DecFsstGbSp} & \DecFsstGbAb & \DecFsstGbWf & \DecFsstGbWs \\
+\bottomrule
+\end{tabular}
+\vspace{-4pt}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    bar width=5.5pt,
+    width=\columnwidth,
+    height=3.15cm,
+    ymin=0, ymax=13.8,
+    ylabel={Throughput (GB/s)},
+    symbolic x coords={FOR+BP,Dict-SWG,REE,FSST},
+    xtick=data,
+    xtick pos=bottom,
+    ytick pos=left,
+    xticklabel style={font=\scriptsize},
+    ylabel style={font=\scriptsize},
+    yticklabel style={font=\scriptsize},
+    legend style={at={(0.5,1.06)},anchor=south,legend columns=4,font=\tiny,draw=none},
+    ymajorgrids=true,
+    grid style=dashed,
+    enlarge x limits=0.18
+]
+\addplot[fill=nativegreen!85] coordinates {(FOR+BP,\DecForGbNat) (Dict-SWG,\DecSwgGbNat) (REE,\DecReeGbNat) (FSST,\DecFsstGbNat)};
+\addplot[fill=spnedblue!90] coordinates {(FOR+BP,\DecForGbSp) (Dict-SWG,\DecSwgGbSp) (REE,\DecReeGbSp) (FSST,\DecFsstGbSp)};
+\addplot[fill=anybloxteal!85] coordinates {(FOR+BP,\DecForGbAb) (Dict-SWG,\DecSwgGbAb) (REE,\DecReeGbAb) (FSST,\DecFsstGbAb)};
+\addplot[fill=wasmorange!85] coordinates {(FOR+BP,\DecForGbWf) (Dict-SWG,\DecSwgGbWf) (REE,\DecReeGbWf) (FSST,\DecFsstGbWf)};
+\legend{Native-\texttt{O3},SPNED-JIT,AnyBlox,Wasm-Full}
+\end{axis}
+\end{tikzpicture}
+\vspace{-5pt}
+\caption{Unified decoded output bandwidth (GB/s) across four columnar decoders under CPU pinning (Xeon Silver 4316).}
+\label{fig:decoders}
+\vspace{-6pt}
+\end{figure}
+
+\subsection{End-to-End Query \& Real DuckDB TPC-H SF=2 Integration}
+Table~\ref{tab:q6} benchmarks a vectorized TPC-H Q6-style pipeline over 10M tuples (4096-tuple L1 morsels). End-to-end, SPNED runs in \textbf{\QeSpMs\,ms} (\QeSpMts\,MT/s, \QeSpRatio$\times$ vs.\ Native C++), whereas AnyBlox Wasm-View slows to \QeAbMs\,ms (\QeAbRatio$\times$) and Wasm Full-Copy reaches \QeWfMs\,ms (\QeWfRatio$\times$). As quantified in Figure~\ref{fig:coldstart}, emitting and mapping all three Q6 JIT decoders via SPNED takes \textbf{\QeColdEmitTotal\,$\mu$s} total on Xeon (\QeColdEmitPer\,$\mu$s/kernel)---\textbf{$135\times$} faster than instantiating a pre-compiled Wasmtime module (\ExpThreeWasmModUs\,$\mu$s)---while on full-stack KVM validation, complete end-to-end startup from raw \texttt{.dsl} text takes \textbf{$86.08\,\mu$s} ($27.98\,\mu$s parse, $17.26\,\mu$s verify, $40.06\,\mu$s codegen+\texttt{W\textasciicircum{}X}), still \textbf{$32.7\times$} faster ($70.2\times$ on codegen+\texttt{W\textasciicircum{}X}) than loading the dedicated 3-function \texttt{q6\_decoders\_simd128.wasm} binary ($2{,}811.8\,\mu$s).
+
+\begin{table}[t]
+\centering
+\caption{End-to-End Q6 Query Latency (10M Rows, 4K-Tuple Morsels; Xeon 4316)}
+\label{tab:q6}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lccc}
+\toprule
+\textbf{Execution Engine} & \textbf{Latency (ms)} & \textbf{Scan (MT/s)} & \textbf{Slowdown} \\
+\midrule
+Native C++ (\texttt{-O3 -mavx2}) & \QeNatMs & \QeNatMts & $1.00\times$ \\
+\textbf{SPNED-AVX2 (Verified 0-Copy)} & \textbf{\QeSpMs} & \textbf{\QeSpMts} & \textbf{\QeSpRatio$\times$} \\
+Wasm-SIMD128 (AnyBlox View) & \QeAbMs & \QeAbMts & \QeAbRatio$\times$ \\
+Wasm-SIMD128 (Full Copy) & \QeWfMs & \QeWfMts & \QeWfRatio$\times$ \\
+Wasm-Scalar (Full Copy) & \QeWsMs & \QeWsMts & \QeWsRatio$\times$ \\
+\bottomrule
+\end{tabular}
+\vspace{-5pt}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar,
+    bar width=16pt,
+    width=0.92\columnwidth,
+    height=2.85cm,
+    ymode=log,
+    ymin=10, ymax=120000, ytick={10,100,1000,10000},
+    ylabel={Cold-Start Latency ($\mu$s)},
+    symbolic x coords={SPNED-Emit+WX,SPNED-Full+KVM,Wasmtime-New},
+    xticklabels={SPNED Emit+\texttt{W\textasciicircum{}X},SPNED Full+Parse,Wasmtime Load},
+    xtick=data,
+    xtick pos=bottom,
+    ytick pos=left,
+    xticklabel style={font=\scriptsize},
+    ylabel style={font=\scriptsize},
+    yticklabel style={font=\scriptsize},
+    ymajorgrids=true,
+    grid style=dashed,
+    enlarge x limits=0.28,
+    nodes near coords,
+    point meta=explicit symbolic,
+    every node near coord/.append style={font=\tiny, fill=white, inner sep=0.8pt}
+]
+\addplot[fill=spnedblue!90] coordinates {
+    (SPNED-Emit+WX,\QeColdEmitTotal) [\QeColdEmitTotal\,$\mu$s]
+    (SPNED-Full+KVM,86.08) [86.08\,$\mu$s]
+    (Wasmtime-New,\ExpThreeWasmModUs) [\ExpThreeWasmModUs\,$\mu$s]
+};
+\end{axis}
+\end{tikzpicture}
+\vspace{-5pt}
+\caption{Three-decoder Q6 cold-start setup cost (log scale): SPNED Xeon IR+\texttt{W\textasciicircum{}X} and full KVM frontend vs.\ Wasmtime.}
+\label{fig:coldstart}
+\vspace{-6pt}
+\end{figure}
+
+Table~\ref{tab:duckdb} validates end-to-end SQL execution inside \textbf{DuckDB} via PyArrow streams over 11.998M authentic TPC-H SF=2 \texttt{lineitem} rows. Two methodological fairness notes apply: (i) all custom decoder streams supply an aligned \texttt{ext\_cents} revenue column alongside the three compressed filter keys (\texttt{for\_bp8} quantity, \texttt{dict\_u8} discount, and \texttt{ree}/\texttt{for\_bp16} shipdate) so DuckDB executes identical SQL predicates and aggregation (isolated 3-column SPNED decode time appears in parentheses); (ii) Table~\ref{tab:duckdb} compares against archival ZSTD Parquet ($122$K row groups). Under sorted data where DuckDB native storage prunes via min/max zonemaps (\DdbSortNatMs\,ms), SPNED feeds Arrow in \textbf{\DdbSortSpMs\,ms} (with only \DdbSortDecMs\,ms spent decoding), trailing DuckDB native memory strictly due to PyArrow bridge marshaling while beating ZSTD Parquet by \textbf{$3.9\times$} and Wasm Full-Copy by $1.29\times$. On unsorted full-table scans, SPNED cuts ZSTD Parquet scan latency by \textbf{$4.68\times$} (\DdbUnsortSpMs\,ms vs.\ \DdbUnsortPqzMs\,ms). Across all 14 live DuckDB v2.0.1 SF=2 verification runs on KVM (checksum \texttt{2460935814185}), SPNED's 3-key columns compress $5.99\times$ sorted ($22.90$\,MB vs.\ $137.31$\,MB raw; $91.54$\,MB total incl.\ \texttt{ext\_cents} vs.\ Parquet ZSTD $53.83$\,MB, Snappy $73.54$\,MB, and Uncompressed $106.04$\,MB) and $3.00\times$ unsorted ($45.77$\,MB), while outperforming even \textbf{Uncompressed} Parquet ($18.95$ vs.\ $29.56$\,ms sorted, $1.56\times$; $96.87$ vs.\ $142.35$\,ms unsorted, $1.47\times$) and Snappy Parquet ($47.60$\,ms sorted, $2.51\times$; $235.05$\,ms unsorted, $2.43\times$).
+
+\begin{table}[t]
+\centering
+\caption{Real DuckDB Single-Thread Integration on TPC-H SF=2 (11.998M Rows; Exact Checksum = 2460935814185; Xeon 4316)}
+\label{tab:duckdb}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccc}
+\toprule
+\multirow{2}{*}{\textbf{Engine / Integration Path}} & \multicolumn{2}{c}{\textbf{Sorted (122K ZM)}} & \multicolumn{2}{c}{\textbf{Unsorted (Full Scan)}} \\
+\cmidrule(lr){2-3} \cmidrule(lr){4-5}
+ & \textbf{ms} & \textbf{MT/s} & \textbf{ms} & \textbf{MT/s} \\
+\midrule
+DuckDB Native Table & \textbf{\DdbSortNatMs} & \textbf{\DdbSortNatMts} & \textbf{\DdbUnsortNatMs} & \textbf{\DdbUnsortNatMts} \\
+\textbf{SPNED $\to$ Arrow Stream} & \textbf{\DdbSortSpMs} & \textbf{\DdbSortSpMts} & \textbf{\DdbUnsortSpMs} & \textbf{\DdbUnsortSpMts} \\
+\quad \textit{(SPNED Decode-Only, 3 Cols)} & \textit{(\DdbSortDecMs)} & \textit{(\DdbSortDecMts)} & \textit{(\DdbUnsortDecMs)} & \textit{(\DdbUnsortDecMts)} \\
+AnyBlox Wasm-SIMD128 $\to$ Arrow & \DdbSortAbMs & \DdbSortAbMts & \DdbUnsortAbMs & \DdbUnsortAbMts \\
+Wasm-SIMD128 Full $\to$ Arrow & \DdbSortWfMs & \DdbSortWfMts & \DdbUnsortWfMs & \DdbUnsortWfMts \\
+DuckDB Parquet (ZSTD, 122K RG) & \DdbSortPqzMs & \DdbSortPqzMts & \DdbUnsortPqzMs & \DdbUnsortPqzMts \\
+\bottomrule
+\end{tabular}
+\vspace{-4pt}
+\end{table}
+
+\subsection{Cascading Loop Fusion \& Lock-Striped Cache Scalability}
+Table~\ref{tab:fusioncache} highlights two compiler/runtime speedups. First, fusing cascaded \texttt{Dictionary -> FOR} in SSA IR eliminates a $40$\,MB temporary column array, boosting throughput by \textbf{\FusSpeedup$\times$} (\FusUnfusedMts{} $\to$ \FusFusedMts\,MT/s on Xeon 4316). To separate L1 residency from pure register elision, our full-stack KVM validation also measures a $16$\,KB L1-tiled unfused morsel baseline ($1{,}040.9$\,MT/s), confirming $1.62\times$ additional gain from full register fusion and $2.27\times$ over $40$\,MB unfused ($1{,}683.4$ vs.\ $742.2$\,MT/s). Second, under barrier-synchronized multi-threaded lookups ($1$--$40$ physical cores), uncached \texttt{mmap+mprotect} induces global TLB IPI shootdowns reaching \CacheFortyMiss\,$\mu$s/morsel at $40$ threads, whereas SHA-256 \texttt{shared\_mutex} cache hits stay at \CacheFortyHit\,$\mu$s/morsel (\textbf{\CacheFortySp$\times$ speedup}). We emphasize that the uncached measurement stresses worst-case synchronized re-compilation barriers; steady-state queries amortize compilation once per file/column schema.
+
+\begin{table}[t]
+\centering
+\caption{Cascading Loop Fusion \& Concurrent \texttt{W\textasciicircum{}X} Code Cache (Xeon 4316)}
+\label{tab:fusioncache}
+\scriptsize
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lc|cccc}
+\toprule
+\multicolumn{2}{c|}{\textbf{IR Loop Fusion (10M Dict+FOR)}} & \textbf{Threads} & \textbf{Hit ($\mu$s)} & \textbf{Uncached ($\mu$s)} & \textbf{Speedup} \\
+\midrule
+Unfused (40\,MB) & \FusUnfusedMts\,MT/s & 1 & \CacheOneHit & \CacheOneMiss & \CacheOneSp$\times$ \\
+\textbf{Fused Single-Pass} & \textbf{\FusFusedMts\,MT/s} & 4 & \CacheFourHit & \CacheFourMiss & \CacheFourSp$\times$ \\
+Speedup & \textbf{\FusSpeedup$\times$} & 8 & \CacheEightHit & \CacheEightMiss & \CacheEightSp$\times$ \\
+ & & 16 & \CacheSixteenHit & \CacheSixteenMiss & \CacheSixteenSp$\times$ \\
+ & & 20 & \CacheTwentyHit & \CacheTwentyMiss & \CacheTwentySp$\times$ \\
+ & & \textbf{40} & \textbf{\CacheFortyHit} & \textbf{\CacheFortyMiss} & \textbf{\CacheFortySp$\times$} \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\end{table}
+
+\subsection{Microarchitectural Sensitivity Sweeps}
+Table~\ref{tab:sensitivity} exposes architectural advantages across three parameter sweeps:
+\begin{enumerate}
+\item \textbf{Unaligned Bit-Widths (4--24\,bit):} On odd 12-bit packing, SPNED (\BwTwelveSp\,MT/s) outperforms \texttt{g++ -O3} (\BwTwelveNat\,MT/s) by $1.97\times$ and AnyBlox Wasm-SIMD128 (\BwTwelveAb\,MT/s) by $2.84\times$, while surpassing AnyBlox by $5.90\times$ on 24-bit unpacking (\BwTwentyfourSp{} vs.\ \BwTwentyfourAb\,MT/s) where Wasm's fixed 128-bit shuffles struggle on cross-byte boundaries.
+\item \textbf{Dictionary Tiers (32-bit \texttt{uint32\_t} Indices):} Evaluating wide 32-bit indices (required for $64$K--$1$M dictionaries, distinct from Table~\ref{tab:decoders}'s 8-bit indices) captures the L1/L2 vs.\ DRAM crossover: in L1 ($256$--$4$K), SW Gather exceeds $2.3\times$ HW Gather (\DictFourkSwg{} vs.\ \DictFourkHwg\,MT/s at $4$K) by bypassing Downfall microcode traps, tapering to $1.44\times$ in L2 ($64$K) and $1.20\times$ at $1$M entries ($4$\,MB L3/DRAM: \DictOnemSwg{} vs.\ \DictOnemHwg\,MT/s) where memory latency narrows the delta.
+\item \textbf{Predicate Selectivity ($1$\%--$90$\%):} SPNED AVX2 branchless mask emission holds $\approx$\,\SelFiftyAvx\,MT/s across all selectivities, avoiding branch misprediction valleys at 50\% selectivity (\SelFiftySca\,MT/s scalar).
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{Microarchitectural Sensitivity (Bit-Width, Cache Tier, Selectivity; Xeon 4316)}
+\label{tab:sensitivity}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Bit-Width (FOR+BP)} & \textbf{Native-\texttt{O3}} & \textbf{SPNED-JIT} & \textbf{AnyBlox} & \textbf{WasmFull} \\
+\midrule
+4-bit (MT/s) & \BwFourNat & \textbf{\BwFourSp} & \BwFourAb & \BwFourWf \\
+8-bit (MT/s) & \BwEightNat & \textbf{\BwEightSp} & \BwEightAb & \BwEightWf \\
+12-bit (MT/s) & \BwTwelveNat & \textbf{\BwTwelveSp} & \BwTwelveAb & \BwTwelveWf \\
+16-bit (MT/s) & \BwSixteenNat & \textbf{\BwSixteenSp} & \BwSixteenAb & \BwSixteenWf \\
+24-bit (MT/s) & \textbf{\BwTwentyfourNat} & \BwTwentyfourSp & \BwTwentyfourAb & \BwTwentyfourWf \\
+\midrule
+\textbf{Dict Tier (\texttt{u32} idx)} & \textbf{Native-\texttt{O3}} & \textbf{SPNED-SWG} & \textbf{SPNED-HWG} & \textbf{AnyBlox} \\
+\midrule
+256 (1\,KB L1) & \DictTsixNat & \textbf{\DictTsixSwg} & \DictTsixHwg & \DictTsixAb \\
+4K (16\,KB L1) & \DictFourkNat & \textbf{\DictFourkSwg} & \DictFourkHwg & \DictFourkAb \\
+64K (256\,KB L2) & \DictSixtyfourkNat & \textbf{\DictSixtyfourkSwg} & \DictSixtyfourkHwg & \DictSixtyfourkAb \\
+1M (4\,MB L3/DRAM) & \DictOnemNat & \textbf{\DictOnemSwg} & \DictOnemHwg & \DictOnemAb \\
+\midrule
+\textbf{Selectivity} & \textbf{Native-\texttt{O3}} & \textbf{SPNED-AVX2} & \textbf{SPNED-Scalar} & \textbf{Gain} \\
+\midrule
+1\% (MT/s) & \SelOneNat & \textbf{\SelOneAvx} & \SelOneSca & $\SelOneGain\times$ \\
+10\% (MT/s) & \SelTenNat & \textbf{\SelTenAvx} & \SelTenSca & $\SelTenGain\times$ \\
+50\% (MT/s) & \SelFiftyNat & \textbf{\SelFiftyAvx} & \SelFiftySca & $\SelFiftyGain\times$ \\
+90\% (MT/s) & \SelNinetyNat & \textbf{\SelNinetyAvx} & \SelNinetySca & $\SelNinetyGain\times$ \\
+\bottomrule
+\end{tabular}
+\vspace{-4pt}
+\end{table}
+
+\subsection{Verifier Soundness, 16-Case Red-Team Audit, \& Scaling}
+To eliminate vacuous validation and probe deep semantic corner cases, we evaluate our real C++17 verifier across three security harnesses:
+\begin{enumerate}
+\item \textbf{16-Case Adversarial Red-Team Suite (Table~\ref{tab:redteam}):} Explicitly tests boundary precision and soundness traps including signed two's-complement bitmask escapes (A1 vs.\ A2), $+\Omega$ absorption wrap-around attempts (A3, A12), negative indexing (A4), FSST $+8$\,B speculative store boundaries (A5 vs.\ A6), illegal shift counts $\ge 64$ (A7), negative logical shifts (A8), multiplicative recurrences (A9), missing lookahead guards (A10), unvalidated REE chunk headers (A11), coupled quadratic recurrences (A13), aliased reset recurrences (A14), one-sided branch-local escapes (A15), and nested-loop induction mutations (A16).
+\item \textbf{10,000-Program Differential Soundness Fuzzer:} Synthesizes random $\mathcal{L}_{\mathrm{DSL}}$ kernels spanning binary ops ($+,-,*, \&,|, \text{\textasciicircum}, \ll, \texttt{>>}, \texttt{>>>}$), branch narrowings, and bounded loops under both GCC \texttt{-O3} and \texttt{ASan+UBSan}; every accepted kernel ($2{,}625 / 10{,}000$, $15{,}942$ concrete boundary/random executions) terminates cleanly with zero OOB escapes.
+\item \textbf{60,000-Trial Non-Vacuous Precision Audit (Table~\ref{tab:verifier}):} Across six encoding schemas ($10{,}000$ randomized trials each: $5{,}000$ valid contracts and $5{,}000$ mutated faults injecting capacity off-by-one shrinks, negative index offsets, shift overflows, or unguarded lookahead), SPNED blocks all \textbf{\ExpTwoTotalUnsafeCaught{} / \ExpTwoTotalUnsafeCaught{}} fault-injected kernels with \textbf{0 False Acceptances (FAR = \ExpTwoFarPct)} while keeping False Rejection Rates (FRR) at $0.00\%$--$\ExpTwoMultiFRR\%$. SPNED checks full declarative kernels ($7$--$20$ vertices) in $\ExpTwoBpUs$--$\ExpTwoFsstUs\,\mu$s and scales linearly at $8.73$\,ns/element on Xeon Silver 4316 (Figure~\ref{fig:scaling}), whereas our four eBPF baseline decoders require $17$--$76$ low-level bytecode instructions under Clang 18 (with unaligned REE loops reaching $52$ instructions under Clang 14) even before unrolling (Figure~\ref{fig:ebpf}). Executing live \textbf{PREVAIL \texttt{v0.2.6}} (\texttt{--termination}) on all four eBPF ELFs confirms both overheads: PREVAIL takes $7.45$--$13.73$\,ms/kernel ($>630\times$ slower than SPNED's $1.94$--$11.82\,\mu$s on KVM) and rejects every decoder (\texttt{Invalid type}, accepting only kernel \texttt{ctx}/packet/map pointers rather than multi-buffer host Arrow arrays).
+\end{enumerate}
+
+\begin{table}[t]
+\centering
+\caption{16-Case Adversarial Red-Team \& Boundary Precision Suite}
+\label{tab:redteam}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llll}
+\toprule
+\textbf{ID} & \textbf{Attack / Boundary Case} & \textbf{Abstract Interval Check} & \textbf{Verdict} \\
+\midrule
+A1 & Signed mask $[-1,5] \mathbin{\&} \texttt{0xFF}$ ($C=16$) & Sign clear $\to [0,255] \not\subseteq [0,15]$ & \textbf{REJECT} \\
+A2 & Positive mask $[0,5] \mathbin{\&} \texttt{0xFF}$ ($C=16$) & Refined $[0,5] \subseteq [0,15]$ & \textbf{ACCEPT} \\
+A3 & $+\Omega$ mul + sub fold attempt & Absorbs $+\infty \to \top$ & \textbf{REJECT} \\
+A4 & Negative index underflow $[-4,100]$ & $l_{\text{idx}} = -4 < 0$ & \textbf{REJECT} \\
+A5 & FSST 8B store missing slack ($800{,}000$) & $u_{\texttt{o}} + 8 > C(\text{out})$ & \textbf{REJECT} \\
+A6 & FSST exact $+8$\,B slack ($800{,}008$) & $u_{\texttt{o}} + 8 \le C(\text{out})$ & \textbf{ACCEPT} \\
+A7 & Shift count $\ge 64$ ($[0,64]$) & Promotes $u_s > 63 \to \top$ & \textbf{REJECT} \\
+A8 & Negative logical right shift $\gg_u$ & Requires $l_x \ge 0 \to \top$ & \textbf{REJECT} \\
+A9 & Non-affine loop ($x \leftarrow x * 2$) & Violates monotone/affine rule & \textbf{REJECT} \\
+A10 & Unguarded FSST escape \texttt{in[i+1]} & $u_{i+1} = L \not\le L-1$ & \textbf{REJECT} \\
+A11 & REE without header precondition & Unvalidated $I_{\text{hdr}} \to \top$ & \textbf{REJECT} \\
+A12 & Left-shift $+\Omega$ + sub fold & Non-finite flag sticky $\top$ & \textbf{REJECT} \\
+A13 & Coupled quadratic ($y\mathord{+=}x; x\mathord{+=}1$) & Mutated $x \to \top \implies y \to \top$ & \textbf{REJECT} \\
+A14 & Aliased reset ($t \leftarrow x; x \leftarrow t+5$) & Mutated $x \to \top \implies t \to \top$ & \textbf{REJECT} \\
+A15 & One-sided branch local (\texttt{if} $c$ \texttt{x<-0}) & Single-branch local $\to \top$ & \textbf{REJECT} \\
+A16 & Nested loop induction (\texttt{i <- i - 1}) & Inner mutation $\to$ non-affine & \textbf{REJECT} \\
+\bottomrule
+\end{tabular}%
+}
+\vspace{-4pt}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Non-Vacuous Verifier Precision \& Fault-Injection Audit (60,000 Total Trials; KVM Verification Env.)}
+\label{tab:verifier}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Encoding Class} & \textbf{$|V|$} & \textbf{$|E|$} & \textbf{Latency ($\mu$s)} & \textbf{FRR (\%)} & \textbf{Unsafe Caught} \\
+\midrule
+Integer Dictionary & \ExpTwoDictV & \ExpTwoDictE & \ExpTwoDictUs & \ExpTwoDictFRR & 5,000 / 5,000 \\
+Scalar Bit-packing & \ExpTwoBpV & \ExpTwoBpE & \ExpTwoBpUs & \ExpTwoBpFRR & 5,000 / 5,000 \\
+Run-End (REE) & \ExpTwoReeV & \ExpTwoReeE & \ExpTwoReeUs & \ExpTwoReeFRR & 5,000 / 5,000 \\
+REE + Dictionary & \ExpTwoReeDictV & \ExpTwoReeDictE & \ExpTwoReeDictUs & \ExpTwoReeDictFRR & 5,000 / 5,000 \\
+FSST String & \ExpTwoFsstV & \ExpTwoFsstE & \ExpTwoFsstUs & \ExpTwoFsstFRR & 5,000 / 5,000 \\
+Multi-Staged & \ExpTwoMultiV & \ExpTwoMultiE & \ExpTwoMultiUs & \ExpTwoMultiFRR & 5,000 / 5,000 \\
+\bottomrule
+\end{tabular}
+\vspace{-4pt}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=\columnwidth,
+    height=3.00cm,
+    xlabel={Graph Complexity $|V| + |E|$},
+    ylabel={Latency ($\mu$s)},
+    xmin=0, xmax=2450,
+    ymin=0, ymax=24,
+    xtick={22,570,1150,2300},
+    xtick pos=bottom,
+    ytick pos=left,
+    xlabel style={font=\scriptsize},
+    ylabel style={font=\scriptsize},
+    tick label style={font=\scriptsize},
+    legend style={at={(0.03,0.95)},anchor=north west,font=\tiny,draw=none},
+    ymajorgrids=true,
+    xmajorgrids=true,
+    grid style=dashed
+]
+\addplot[color=spnedblue, mark=*, thick] coordinates {
+    (22,\ExpTwoPOneUs) (115,\ExpTwoPTwoUs) (230,\ExpTwoPThreeUs)
+    (570,\ExpTwoPFourUs) (1150,\ExpTwoPFiveUs) (2300,\ExpTwoPSixUs)
+};
+\addplot[color=wasmorange, dashed, mark=triangle*, thick] coordinates {
+    (22,0.19) (115,1.00) (230,2.01) (570,4.98) (1150,10.04) (2300,20.08)
+};
+\legend{SPNED Xeon 4316 Measured,Linear Fit ($8.73$\,ns/elem)}
+\end{axis}
+\end{tikzpicture}
+\vspace{-5pt}
+\caption{Linear $O(|V|+|E|)$ verifier scaling across stress-test DAGs ($22$ to $2{,}300$ elements; Xeon Silver 4316).}
+\label{fig:scaling}
+\vspace{-6pt}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    ybar=3pt,
+    bar width=10pt,
+    width=\columnwidth,
+    height=2.85cm,
+    ymin=0, ymax=94,
+    ylabel={Verified Units (Count)},
+    symbolic x coords={FOR+BP,Dict,REE,FSST},
+    xtick=data,
+    xtick pos=bottom,
+    ytick pos=left,
+    xticklabel style={font=\scriptsize},
+    ylabel style={font=\scriptsize},
+    yticklabel style={font=\scriptsize},
+    legend style={at={(0.5,1.06)},anchor=south,legend columns=2,font=\tiny,draw=none},
+    ymajorgrids=true,
+    grid style=dashed,
+    enlarge x limits=0.2,
+    nodes near coords,
+    every node near coord/.append style={font=\tiny, fill=white, inner sep=0.6pt}
+]
+\addplot[fill=ebpfpurple!80] coordinates {(FOR+BP,17) (Dict,19) (REE,42) (FSST,76)};
+\addplot[fill=spnedblue!90] coordinates {(FOR+BP,\ExpTwoBpV) (Dict,\ExpTwoDictV) (REE,\ExpTwoReeV) (FSST,\ExpTwoFsstV)};
+\legend{eBPF Bytecode Instructions,SPNED IR Vertices $|V|$}
+\end{axis}
+\end{tikzpicture}
+\vspace{-5pt}
+\caption{Verification surface comparison: lowered eBPF bytecode instructions (Clang 18) vs.\ pre-lowered SPNED IR vertices ($|V|$).}
+\label{fig:ebpf}
+\vspace{-6pt}
+\end{figure}
+
+\subsection{Boundary-Crossing Anatomy and Dual-Socket NUMA Scaling}
+Figure~\ref{fig:boundary} and Figure~\ref{fig:breakdown} dissect per-tuple FFI crossing and memory copy costs across batch sizes ($0$\,B empty probes to $64$K tuples). At empty invocation ($0$\,B), SPNED executes a direct native call in \ExpThreeZeroSp\,ns whereas Wasmtime takes \ExpThreeZeroWf--\ExpThreeZeroAb\,ns ($29.4\times$). At a 4K-tuple ($16$\,KB) morsel, isolating Wasm Full-Copy reveals \textbf{\ExpThreeFfiNs\,ns} Empty-FFI + \textbf{\ExpThreeCopyInNs\,ns} Copy-In + \textbf{\ExpThreeExecNs\,ns} Wasm-SIMD128 Execution + \textbf{\ExpThreeCopyOutNs\,ns} Copy-Out ($948.7$\,ns total, matching the $961.9$\,ns 4K-tuple end-to-end call, vs.\ AnyBlox's $827.6$\,ns / $840.3$\,ns without Copy-Out). Notably, Wasm-View exhibits a non-monotonic step between $4{,}096$ tuples ($0.205$\,ns/tuple) and $16{,}384$ tuples ($0.316$\,ns/tuple) because a $64$\,KB output slice overflows Ice Lake-SP's $48$\,KB per-core L1d cache, whereas SPNED remains nearly flat ($0.112 \to 0.121$\,ns/tuple) by streaming directly into caller buffers.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{semilogxaxis}[
+    width=0.96\columnwidth,
+    height=2.95cm,
+    log basis x=2,
+    xlabel={Batch Size (Tuples)},
+    ylabel={Latency (ns / tuple)},
+    xmin=1, xmax=65536,
+    ymin=0.05, ymax=120,
+    ymode=log,
+    xtick={1,16,64,256,1024,4096,16384,65536},
+    xticklabels={1,16,64,256,1K,4K,16K,64K},
+    xtick pos=bottom,
+    ytick pos=left,
+    xlabel style={font=\scriptsize},
+    ylabel style={font=\scriptsize},
+    tick label style={font=\scriptsize},
+    legend style={at={(0.98,0.97)},anchor=north east,font=\tiny,draw=none},
+    ymajorgrids=true,
+    xmajorgrids=true,
+    grid style=dashed
+]
+\addplot[color=wasmorange, mark=square*, thick] coordinates {
+    (1,97.780) (16,6.260) (64,1.949) (256,0.618) (1024,0.448) (4096,0.235) (16384,0.437) (65536,0.435)
+};
+\addplot[color=anybloxteal, mark=triangle*, thick] coordinates {
+    (1,94.405) (16,6.084) (64,1.717) (256,0.571) (1024,0.286) (4096,0.205) (16384,0.316) (65536,0.299)
+};
+\addplot[color=spnedblue, mark=*, thick] coordinates {
+    (1,4.400) (16,0.331) (64,0.347) (256,0.118) (1024,0.111) (4096,0.112) (16384,0.121) (65536,0.128)
+};
+\legend{Wasm-FullCopy,AnyBlox-View,SPNED-JIT}
+\end{semilogxaxis}
+\end{tikzpicture}
+\vspace{-5pt}
+\caption{Per-tuple boundary crossing and L1d cache spillover at $16$K tuples (log-log scale; Xeon Silver 4316).}
+\label{fig:boundary}
+\vspace{-6pt}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    xbar stacked,
+    bar width=9pt,
+    width=0.92\columnwidth,
+    height=2.65cm,
+    xmin=0, xmax=1050,
+    xtick={0,200,400,600,800,1000},
+    xtick pos=bottom,
+    ytick pos=left,
+    xlabel={Latency per 4K-Tuple (16\,KB) Morsel (ns)},
+    symbolic y coords={AnyBlox-View,Wasm-FullCopy},
+    ytick=data,
+    yticklabel style={font=\scriptsize},
+    xlabel style={font=\scriptsize},
+    xticklabel style={font=\scriptsize},
+    legend style={at={(0.5,1.08)},anchor=south,legend columns=4,font=\tiny,draw=none},
+    xmajorgrids=true,
+    grid style=dashed,
+    enlarge y limits=0.6
+]
+\addplot[fill=ebpfpurple!75] coordinates {(\ExpThreeFfiNs,Wasm-FullCopy) (\ExpThreeFfiNs,AnyBlox-View)};
+\addplot[fill=wasmorange!85] coordinates {(\ExpThreeCopyInNs,Wasm-FullCopy) (\ExpThreeCopyInNs,AnyBlox-View)};
+\addplot[fill=spnedblue!80] coordinates {(\ExpThreeExecNs,Wasm-FullCopy) (\ExpThreeExecNs,AnyBlox-View)};
+\addplot[fill=anybloxteal!85] coordinates {(\ExpThreeCopyOutNs,Wasm-FullCopy) (0,AnyBlox-View)};
+\legend{Empty FFI,Copy-In,SIMD128 Exec,Copy-Out}
+\end{axis}
+\end{tikzpicture}
+\vspace{-5pt}
+\caption{Isolated 4K-tuple (16\,KB) morsel FFI, data-copy, and compute breakdown inside Wasmtime (Xeon Silver 4316).}
+\label{fig:breakdown}
+\vspace{-6pt}
+\end{figure}
+
+Finally, Table~\ref{tab:numa} and Figure~\ref{fig:numa} scale decoding from $1$ to $64$ threads across both sockets relative to \texttt{STREAM} Triad~\cite{mccalpin1995stream}. At $40$ physical cores ($20$/socket), SPNED reaches \textbf{\ExpFourFortySp\,GB/s} effective host bandwidth (matching Native \texttt{-O3}'s \ExpFourFortyNat\,GB/s and saturating the \ExpFourFortyStream\,GB/s memory wall), whereas Wasm Full-Copy stalls at \ExpFourFortyWf\,GB/s ($2.60\times$ lower useful throughput) because copy-in/copy-out saturate DRAM channels prematurely. Moving from $40$ physical cores to $64$ threads introduces hyperthread contention on dual-channel DIMMs and first-touch NUMA imbalance without socket pinning, causing throughput to recede to \ExpFourSixtyfourSp\,GB/s across all engines; our updated artifact harness exposes physical-core-first pinning and unified FOR-8bit timing across all four engines to eliminate scheduling noise on bare-metal servers.
+
+\begin{table}[t]
+\centering
+\caption{Dual-Socket NUMA Scaling vs.\ \texttt{STREAM} Triad (100M Tuples, Effective Read+Write GB/s; Xeon 4316)}
+\label{tab:numa}
+\scriptsize
+\begin{tabular}{cccccc}
+\toprule
+\textbf{Threads} & \textbf{STREAM} & \textbf{Native-\texttt{O3}} & \textbf{SPNED-JIT} & \textbf{AnyBlox} & \textbf{WasmFull} \\
+\midrule
+1 & \ExpFourOneStream & \ExpFourOneNat & \ExpFourOneSp & \ExpFourOneAb & \ExpFourOneWf \\
+4 & \ExpFourFourStream & \ExpFourFourNat & \ExpFourFourSp & \ExpFourFourAb & \ExpFourFourWf \\
+8 & \ExpFourEightStream & \ExpFourEightNat & \ExpFourEightSp & \ExpFourEightAb & \ExpFourEightWf \\
+16 & \ExpFourSixteenStream & \ExpFourSixteenNat & \ExpFourSixteenSp & \ExpFourSixteenAb & \ExpFourSixteenWf \\
+20 & \ExpFourTwentyStream & \ExpFourTwentyNat & \ExpFourTwentySp & \ExpFourTwentyAb & \ExpFourTwentyWf \\
+32 & \ExpFourThirtytwoStream & \ExpFourThirtytwoNat & \ExpFourThirtytwoSp & \ExpFourThirtytwoAb & \ExpFourThirtytwoWf \\
+\textbf{40} & \textbf{\ExpFourFortyStream} & \textbf{\ExpFourFortyNat} & \textbf{\ExpFourFortySp} & \ExpFourFortyAb & \ExpFourFortyWf \\
+64 & \ExpFourSixtyfourStream & \ExpFourSixtyfourNat & \ExpFourSixtyfourSp & \ExpFourSixtyfourAb & \ExpFourSixtyfourWf \\
+\bottomrule
+\end{tabular}
+\vspace{-5pt}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+    width=\columnwidth,
+    height=3.20cm,
+    xlabel={Concurrent Threads},
+    ylabel={Host Bandwidth (GB/s)},
+    xmin=1, xmax=64,
+    ymin=0, ymax=120,
+    xtick={1,8,20,32,40,64},
+    xtick pos=bottom,
+    ytick pos=left,
+    xlabel style={font=\scriptsize},
+    ylabel style={font=\scriptsize},
+    tick label style={font=\scriptsize},
+    legend style={at={(0.5,1.08)},anchor=south,font=\tiny,draw=none,legend columns=3},
+    ymajorgrids=true,
+    xmajorgrids=true,
+    grid style=dashed
+]
+\addplot[color=black!65, dashed, mark=diamond*, thick] coordinates {
+    (1,\ExpFourOneStream) (4,\ExpFourFourStream) (8,\ExpFourEightStream) (16,\ExpFourSixteenStream) (20,\ExpFourTwentyStream) (32,\ExpFourThirtytwoStream) (40,\ExpFourFortyStream) (64,\ExpFourSixtyfourStream)
+};
+\addplot[color=nativegreen, mark=square*, thick] coordinates {
+    (1,\ExpFourOneNat) (4,\ExpFourFourNat) (8,\ExpFourEightNat) (16,\ExpFourSixteenNat) (20,\ExpFourTwentyNat) (32,\ExpFourThirtytwoNat) (40,\ExpFourFortyNat) (64,\ExpFourSixtyfourNat)
+};
+\addplot[color=spnedblue, mark=*, thick] coordinates {
+    (1,\ExpFourOneSp) (4,\ExpFourFourSp) (8,\ExpFourEightSp) (16,\ExpFourSixteenSp) (20,\ExpFourTwentySp) (32,\ExpFourThirtytwoSp) (40,\ExpFourFortySp) (64,\ExpFourSixtyfourSp)
+};
+\addplot[color=anybloxteal, mark=triangle*, thick] coordinates {
+    (1,\ExpFourOneAb) (4,\ExpFourFourAb) (8,\ExpFourEightAb) (16,\ExpFourSixteenAb) (20,\ExpFourTwentyAb) (32,\ExpFourThirtytwoAb) (40,\ExpFourFortyAb) (64,\ExpFourSixtyfourAb)
+};
+\addplot[color=wasmorange, mark=pentagon*, thick] coordinates {
+    (1,\ExpFourOneWf) (4,\ExpFourFourWf) (8,\ExpFourEightWf) (16,\ExpFourSixteenWf) (20,\ExpFourTwentyWf) (32,\ExpFourThirtytwoWf) (40,\ExpFourFortyWf) (64,\ExpFourSixtyfourWf)
+};
+\legend{STREAM Triad,Native-\texttt{O3},SPNED-JIT,AnyBlox-View,Wasm-Full}
+\end{axis}
+\end{tikzpicture}
+\vspace{-5pt}
+\caption{Dual-socket NUMA memory-wall saturation across $1$--$64$ threads (Xeon Silver 4316).}
+\label{fig:numa}
+\vspace{-6pt}
+\end{figure}
+
+\section{Related Work}\label{sec:related}
+\textbf{Columnar Encodings \& Extensible Execution.} FastLanes~\cite{afroozeh2023fastlanes}, ALP~\cite{afroozeh2023alp}, FSST~\cite{boncz2020fsst}, and BtrBlocks~\cite{kuschewski2023btrblocks} deliver compact storage footprints and SIMD-friendly decompression, yet rolling out novel encodings across analytical engines~\cite{raasveldt2019duckdb,duckdb2025duckdb,neumann2020umbra,pedreira2023composable,schulze2024clickhouse} stalls behind native format support~\cite{prammer2025towards}. Query compilation frameworks such as Umbra~\cite{neumann2020umbra} and morsel-driven parallelism~\cite{leis2014morsel,sichert2024efficient} eliminate operator interpretation overhead across relational plans, whereas external cloud engines and exchange formats~\cite{lamb2024apache,armenatzoglou2022amazon,apache2025arrowflight}, learned query optimizers~\cite{anneser2023autosteer}, and containerized native UDFs~\cite{saur2022containerized} either hardcode fixed readers or pay coarse isolation costs. SPNED brings native code generation and cascading loop fusion cleanly down to third-party storage plugins without sacrificing memory safety.
+
+\textbf{Sandboxed Plugins: SFI, WebAssembly, and eBPF.} WebAssembly~\cite{haas2017bringing,watt2018mechanising,bytecode2019wasmtime,jangda2019notso,yan2021understanding} provides portable Software Fault Isolation~\cite{wahbe1993sfi} over 32-bit linear heaps, powering multi-tenant cloud UDFs in Faasm~\cite{shillaker2020faasm}, Snowflake external functions~\cite{snowflake2025external}, and extensible self-describing encodings in AnyBlox~\cite{gienieczko2025anyblox}. However, Theorem~\ref{thm:sep} and our NUMA measurements show that disjoint SFI heaps still incur unavoidable copy-in traffic, FFI transition latency, and 128-bit Cranelift vector ceilings vs.\ pre-lowered direct host execution. On the OS and storage pushdown front, XRP~\cite{zhong2022xrp}, Delilah~\cite{hedam2023delilah}, and eBPF/XDP networking pipelines~\cite{vieira2020fast} apply eBPF sandboxing, and PREVAIL~\cite{gershuni2019simple} validates native binaries via zone abstract domains. Because post-lowering register/branch explosion triggers subtle range bugs~\cite{paul2021cve,vishwanathan2023verifying,sun2024finding}, SPNED draws from Proof-Carrying Code~\cite{necula1997pcc} and Safe SFI~\cite{bosamiya2022provably} to verify structured $\mathcal{L}_{\mathrm{DSL}}$ graphs before lowering~\cite{cousot1977abstract}.
+
+\textbf{Microarchitectural \& Memory Safety.} Whereas classical native plugin risks stem from C/C++ buffer overflows~\cite{sqlite2022cve,redhat2017cve,saur2022containerized}, speculative transient execution bugs such as Downfall / Gather Data Sampling (GDS)~\cite{moghimi2023downfall} cripple hardware \texttt{vpgatherdd} pipelines through microcode serialization. By decoupling static bounds safety from target lowering, SPNED selects software-extracted AVX2 gather dynamically on affected systems without impacting security guarantees.
+
+\section{Discussion, Threats to Validity, and Conclusion}\label{sec:conc}
+\textbf{Scope \& Limitations.} Restricting $\mathcal{L}_{\mathrm{DSL}}$ to Turing-incomplete bounded loops intentionally excludes arbitrary pointer chasing, heap allocation, and unstructured byte-stream finite automata such as JSON parsers~\cite{langdale2019parsing}; general non-decoding UDFs remain better served by WebAssembly sandboxes~\cite{shillaker2020faasm}. Supporting future vector ISAs (e.g., ARM NEON/SVE or AVX-512 masked tails) requires updating only our modular target emitter (\texttt{x64\_assembler.hpp}) while leaving Algorithm~\ref{alg:verify} and Theorem~\ref{thm:sound} invariant across targets.
+
+\textbf{Threats to Validity.} First, while Tables~\ref{tab:decoders}--\ref{tab:sensitivity} and~\ref{tab:numa} report empirical hardware throughput directly on dual-socket Ice Lake-SP Xeon servers, CPUs unaffected by GDS microcode serialization exhibit unthrottled \texttt{vpgatherdd} speeds selected seamlessly by Algorithm~\ref{alg:codegen}. Second, Table~\ref{tab:duckdb}'s ZSTD Parquet baseline reflects archival storage density; our full-stack KVM SF=2 codec sweep confirms lightweight Snappy and Uncompressed Parquet reduce codec CPU cost while still trailing SPNED by $1.56$--$2.51\times$ sorted and $1.47$--$2.43\times$ unsorted, whereas DuckDB's Arrow stream adapter incurs fixed Python C-FFI bridge overhead visible when contrasting end-to-end times against isolated 3-column decoding. Third, Table~\ref{tab:verifier}'s non-vacuous fault-injection latency numbers were recorded inside the 2-vCPU KVM environment executing the identical C++17 prover; server-side microsecond scaling ($8.73$\,ns/element) confirms identical asymptotic $O(|V|+|E|)$ complexity across architectures.
+
+\textbf{Artifact \& Reproducibility Overview.} All components—including the clean-room C++17 compiler (\texttt{include/spned/}), twelve declarative \texttt{.dsl} kernels, the 16-case adversarial red-team test suite, the 10,000-program differential soundness fuzzer, the 60,000-trial non-vacuous verifier harness, C/Python DuckDB Arrow bindings (\texttt{libspned\_duckdb.so}), Wasm/eBPF/PREVAIL baselines, and automated log-parsing scripts—compile cleanly under standard GCC/Clang toolchains without proprietary dependencies and pass full end-to-end bit-exact verification.
+
+\textbf{Conclusion.} SPNED resolves the storage-plugin expressiveness--safety--performance trilemma by decoupling safety verification from low-level vector code generation. By verifying declarative $\mathcal{L}_{\mathrm{DSL}}$ kernels using an $O(|V|+|E|)$ absorbing-extremum interval lattice before lowering to GDS-aware AVX2 native code over caller-owned buffers, SPNED saturates dual-socket host memory (\ExpFourFortySp\,GB/s), eliminates WebAssembly copy penalties inside DuckDB TPC-H SF=2 scans, reduces cold-start initialization by $135\times$, and rejects all $30{,}000$ fault-injected invalid decoders with $0.00\%$ false acceptances—establishing pre-lowered abstract interpretation as a practical foundation for extensible analytics.
+
+\section*{Acknowledgment \& AI Use Disclosure}
+{\footnotesize Per IEEE publication guidelines on AI-generated content, generative AI coding assistants were used solely for auxiliary boilerplate refactoring and manuscript prose polishing; all formal proofs, compiler designs, security test suites, and empirical measurements were authored, executed, and verified directly by the authors.}
+
+\IEEEtriggeratref{25}
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}

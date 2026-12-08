@@ -1,195 +1,53 @@
-#include <iostream>
-#include <fstream>
-#include <vector>
-#include <chrono>
-#include <cstring>
-#include <iomanip>
-#include <cstdint>
-#include <cassert>
-#include <cmath>
-#include <numeric>
+#include "spned/spned_compiler.hpp"
 #include <algorithm>
-#include <string>
-#include <sys/mman.h>
+#include <cassert>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
 #include <immintrin.h>
+#include <iostream>
+#include <numeric>
+#include <pthread.h>
+#include <sched.h>
+#include <string>
+#include <vector>
+
+#ifdef HAS_WASMTIME
 #include <wasm.h>
 #include <wasmtime.h>
+#endif
 
-static const __int128 ABS_INF = ((__int128)1 << 62);
-
-struct SoundInterval {
-    __int128 l, u;
-    bool neg_inf, pos_inf, is_bot;
-    static SoundInterval bottom() { return {0, 0, false, false, true}; }
-    static SoundInterval top()    { return {-ABS_INF, ABS_INF, true, true, false}; }
-    static SoundInterval exact(int64_t a, int64_t b) {
-        if (a > b) return bottom();
-        return {a, b, false, false, false};
-    }
-    bool is_finite() const { return !is_bot && !neg_inf && !pos_inf; }
-};
-
-inline SoundInterval iv_add(SoundInterval a, SoundInterval b) {
-    if (a.is_bot || b.is_bot) return SoundInterval::bottom();
-    SoundInterval r{0, 0, a.neg_inf || b.neg_inf, a.pos_inf || b.pos_inf, false};
-    if (!r.neg_inf) { __int128 lo = a.l + b.l; if (lo <= -ABS_INF) { r.neg_inf = true; r.l = -ABS_INF; } else r.l = lo; }
-    else r.l = -ABS_INF;
-    if (!r.pos_inf) { __int128 hi = a.u + b.u; if (hi >= ABS_INF) { r.pos_inf = true; r.u = ABS_INF; } else r.u = hi; }
-    else r.u = ABS_INF;
-    return r;
+#ifdef HAS_UBPF
+extern "C" {
+#include "ubpf.h"
 }
+#endif
 
-inline SoundInterval iv_mul(SoundInterval a, SoundInterval b) {
-    if (a.is_bot || b.is_bot) return SoundInterval::bottom();
-    if (!a.is_finite() || !b.is_finite()) return SoundInterval::top();
-    __int128 p1 = a.l * b.l, p2 = a.l * b.u, p3 = a.u * b.l, p4 = a.u * b.u;
-    __int128 lo = std::min({p1, p2, p3, p4}), hi = std::max({p1, p2, p3, p4});
-    SoundInterval r{lo, hi, false, false, false};
-    if (lo <= -ABS_INF) { r.neg_inf = true; r.l = -ABS_INF; }
-    if (hi >=  ABS_INF) { r.pos_inf = true; r.u =  ABS_INF; }
-    return r;
+using namespace spned;
+
+static void pin_cpu0() {
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(0, &cs);
+    pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cs);
 }
-
-inline SoundInterval iv_bitmask(SoundInterval a, int64_t mask) {
-    if (a.is_bot) return SoundInterval::bottom();
-    if (mask < 0) return SoundInterval::top();
-    if (!a.neg_inf && a.l >= 0) {
-        __int128 hi = a.pos_inf ? (__int128)mask : std::min(a.u, (__int128)mask);
-        return {0, hi, false, false, false};
-    }
-    return {0, (__int128)mask, false, false, false};
-}
-
-inline SoundInterval iv_loop_summary(SoundInterval init, SoundInterval trip_k, SoundInterval step_delta) {
-    if (init.is_bot || trip_k.is_bot || step_delta.is_bot) return SoundInterval::bottom();
-    if (!init.is_finite() || !trip_k.is_finite() || !step_delta.is_finite() || trip_k.l < 0) return SoundInterval::top();
-    __int128 K = trip_k.u;
-    SoundInterval span = iv_mul(SoundInterval::exact((int64_t)K, (int64_t)K),
-                                {std::min((__int128)0, step_delta.l), std::max((__int128)0, step_delta.u), false, false, false});
-    return iv_add(init, span);
-}
-
-inline bool iv_check_mem(SoundInterval idx, int64_t capacity) {
-    if (idx.is_bot) return true;
-    return idx.is_finite() && idx.l >= 0 && idx.u < capacity;
-}
-
-class ColumnarJIT {
-    std::vector<void*> pages;
-    void* alloc_exec(const std::vector<uint8_t>& code) {
-        void* mem = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        std::memcpy(mem, code.data(), code.size());
-        mprotect(mem, 4096, PROT_READ | PROT_EXEC);
-        pages.push_back(mem);
-        return mem;
-    }
-public:
-    ~ColumnarJIT() { for (void* p : pages) munmap(p, 4096); }
-
-    void* emit_for_bitpack_avx2() {
-        return alloc_exec({
-            0xc5,0xf9,0x6e,0xd1, 0xc4,0xe2,0x7d,0x58,0xd2,
-            0x48,0x31,0xc9, 0x49,0x89,0xd0, 0x49,0x83,0xe0,0xf8,
-            0x4c,0x39,0xc1, 0x73,0x15,
-            0xc4,0xe2,0x7d,0x31,0x04,0x0f,
-            0xc5,0xfd,0xfe,0xc2,
-            0xc5,0xfe,0x7f,0x04,0x8e,
-            0x48,0x83,0xc1,0x08, 0xeb,0xe6,
-            0x48,0x39,0xd1, 0x73,0x14,
-            0x0f,0xb6,0x04,0x0f,
-            0xc4,0xc1,0x79,0x7e,0xd1,
-            0x44,0x01,0xc8,
-            0x89,0x04,0x8e,
-            0x48,0xff,0xc1, 0xeb,0xe7,
-            0xc5,0xf8,0x77, 0xc3
-        });
-    }
-
-    void* emit_dict_hwgather() {
-        return alloc_exec({
-            0x4d,0x31,0xc0, 0x49,0x89,0xc9, 0x49,0x83,0xe1,0xf8,
-            0x4d,0x39,0xc8, 0x73,0x1c,
-            0xc4,0xa2,0x7d,0x31,0x04,0x07,
-            0xc5,0xed,0x76,0xd2,
-            0xc4,0xe2,0x6d,0x90,0x0c,0x86,
-            0xc4,0xa1,0x7e,0x7f,0x0c,0x82,
-            0x49,0x83,0xc0,0x08, 0xeb,0xdf,
-            0x49,0x39,0xc8, 0x73,0x11,
-            0x42,0x0f,0xb6,0x04,0x07,
-            0x8b,0x04,0x86,
-            0x42,0x89,0x04,0x82,
-            0x49,0xff,0xc0, 0xeb,0xea,
-            0xc5,0xf8,0x77, 0xc3
-        });
-    }
-
-    // GDS-Aware 8-wide Software Gather (vmovd + vpinsrd + coalesced 128-bit vmovdqu stores)
-    void* emit_dict_avx2() {
-        return alloc_exec({
-            0x4d,0x31,0xc0,0x49,0x89,0xc9,0x49,0x83,0xe1,0xf8,0x4d,0x39,0xc8,0x73,0x77,
-            0x42,0x0f,0xb6,0x04,0x07,0x46,0x0f,0xb6,0x54,0x07,0x01,0x46,0x0f,0xb6,0x5c,0x07,0x02,
-            0xc5,0xf9,0x6e,0x04,0x86,0x42,0x0f,0xb6,0x44,0x07,0x03,
-            0xc4,0xa3,0x79,0x22,0x04,0x96,0x01,0x46,0x0f,0xb6,0x54,0x07,0x04,
-            0xc4,0xa3,0x79,0x22,0x04,0x9e,0x02,0x46,0x0f,0xb6,0x5c,0x07,0x05,
-            0xc4,0xe3,0x79,0x22,0x04,0x86,0x03,0x42,0x0f,0xb6,0x44,0x07,0x06,
-            0xc4,0xa1,0x79,0x6e,0x0c,0x96,0x46,0x0f,0xb6,0x54,0x07,0x07,
-            0xc4,0xa3,0x71,0x22,0x0c,0x9e,0x01,
-            0xc4,0xe3,0x71,0x22,0x0c,0x86,0x02,
-            0xc4,0xa3,0x71,0x22,0x0c,0x96,0x03,
-            0xc4,0xa1,0x7a,0x7f,0x04,0x82,
-            0xc4,0xa1,0x7a,0x7f,0x4c,0x82,0x10,
-            0x49,0x83,0xc0,0x08,0xeb,0x84,
-            0x49,0x39,0xc8,0x73,0x11,
-            0x42,0x0f,0xb6,0x04,0x07,0x8b,0x04,0x86,0x42,0x89,0x04,0x82,0x49,0xff,0xc0,0xeb,0xea,0xc3
-        });
-    }
-
-    void* emit_ree_avx2() {
-        return alloc_exec({
-            0x4d,0x31,0xc0,0x4d,0x31,0xc9,0x49,0x39,0xd0,0x73,0x49,
-            0x46,0x8b,0x14,0x86,0xc4,0xa2,0x7d,0x58,0x04,0x87,0x42,0x8b,0x04,0x87,
-            0x4d,0x8d,0x59,0x08,0x4d,0x39,0xd3,0x77,0x0c,
-            0xc4,0xa1,0x7e,0x7f,0x04,0x89,0x49,0x83,0xc1,0x08,0xeb,0xeb,
-            0x4d,0x8d,0x59,0x04,0x4d,0x39,0xd3,0x77,0x0a,
-            0xc4,0xa1,0x7a,0x7f,0x04,0x89,0x49,0x83,0xc1,0x04,
-            0x4d,0x39,0xd1,0x73,0x09,0x42,0x89,0x04,0x89,0x49,0xff,0xc1,0xeb,0xf2,
-            0x49,0xff,0xc0,0xeb,0xb2,0xc5,0xf8,0x77,0xc3
-        });
-    }
-
-    void* emit_fsst_native() {
-        return alloc_exec({
-            0x4d,0x31,0xc9, 0x48,0x31,0xc0,
-            0x49,0x39,0xf1, 0x73,0x3b,
-            0x46,0x0f,0xb6,0x14,0x0f,
-            0x41,0x81,0xfa,0xff,0x00,0x00,0x00, 0x74,0x15,
-            0x4e,0x8b,0x1c,0xd2,
-            0x4d,0x89,0x1c,0x00,
-            0x46,0x0f,0xb6,0x1c,0x11,
-            0x4c,0x01,0xd8,
-            0x49,0xff,0xc1, 0xeb,0xd8,
-            0x49,0xff,0xc1,
-            0x49,0x39,0xf1, 0x73,0x10,
-            0x46,0x8a,0x14,0x0f,
-            0x45,0x88,0x14,0x00,
-            0x48,0xff,0xc0, 0x49,0xff,0xc1, 0xeb,0xc0,
-            0xc3
-        });
-    }
-};
 
 __attribute__((noinline)) void native_for_bp(const uint8_t* __restrict in, int32_t* __restrict out, size_t n, int32_t base) {
-    for (size_t i = 0; i < n; ++i) out[i] = base + (int32_t)in[i];
+    for (size_t i = 0; i < n; ++i) out[i] = base + static_cast<int32_t>(in[i]);
 }
 __attribute__((noinline)) void native_dict_gcc(const uint8_t* __restrict in, const int32_t* __restrict dict, int32_t* __restrict out, size_t n) {
     for (size_t i = 0; i < n; ++i) out[i] = dict[in[i]];
 }
-__attribute__((noinline)) void native_dict_avx2(const uint8_t* __restrict in, const int32_t* __restrict dict, int32_t* __restrict out, size_t n) {
-    size_t i = 0, lim = n & ~7ULL;
-    for (; i < lim; i += 8) {
-        __m256i idx = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i*)(in + i)));
+__attribute__((noinline)) void native_dict_hwgather(const uint8_t* __restrict in, const int32_t* __restrict dict, int32_t* __restrict out, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m128i u8v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(in + i));
+        __m256i idx = _mm256_cvtepu8_epi32(u8v);
         __m256i val = _mm256_i32gather_epi32(dict, idx, 4);
-        _mm256_storeu_si256((__m256i*)(out + i), val);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(out + i), val);
     }
     for (; i < n; ++i) out[i] = dict[in[i]];
 }
@@ -216,20 +74,23 @@ __attribute__((noinline)) size_t native_fsst(const uint8_t* __restrict in, size_
     return o;
 }
 
+#ifdef HAS_WASMTIME
 struct WasmRunner {
     wasm_engine_t* engine = nullptr;
     wasmtime_store_t* store = nullptr;
     wasmtime_context_t* ctx = nullptr;
     wasmtime_module_t* mod = nullptr;
-    wasmtime_instance_t inst;
+    wasmtime_instance_t inst{};
     uint8_t* mem = nullptr;
-    wasmtime_func_t f_bp, f_dict, f_ree, f_fsst;
+    wasmtime_func_t f_bp{}, f_dict{}, f_ree{}, f_fsst{};
 
     bool init(const char* wasm_path) {
         std::ifstream f(wasm_path, std::ios::binary | std::ios::ate);
         if (!f) return false;
-        size_t sz = (size_t)f.tellg(); f.seekg(0);
-        std::vector<uint8_t> bytes(sz); f.read((char*)bytes.data(), (std::streamsize)sz);
+        size_t sz = static_cast<size_t>(f.tellg());
+        f.seekg(0);
+        std::vector<uint8_t> bytes(sz);
+        f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(sz));
 
         engine = wasm_engine_new();
         store = wasmtime_store_new(engine, nullptr, nullptr);
@@ -255,49 +116,153 @@ struct WasmRunner {
         if (engine) wasm_engine_delete(engine);
     }
 };
+#endif
 
-static double mean_vec(const std::vector<double>& v) {
-    return std::accumulate(v.begin(), v.end(), 0.0) / (double)v.size();
+#ifdef HAS_UBPF
+struct UbpfKernel {
+    struct ubpf_vm* vm = nullptr;
+    ubpf_jit_fn fn = nullptr;
+    bool init(const char* bin_path) {
+        std::ifstream f(bin_path, std::ios::binary | std::ios::ate);
+        if (!f) return false;
+        size_t sz = static_cast<size_t>(f.tellg());
+        f.seekg(0);
+        std::vector<uint8_t> code(sz);
+        f.read(reinterpret_cast<char*>(code.data()), static_cast<std::streamsize>(sz));
+        vm = ubpf_create();
+        char* err = nullptr;
+        if (ubpf_load(vm, code.data(), code.size(), &err) < 0) {
+            if (err) free(err);
+            ubpf_destroy(vm); vm = nullptr; return false;
+        }
+        fn = ubpf_compile(vm, &err);
+        if (err) free(err);
+        return fn != nullptr;
+    }
+    ~UbpfKernel() { if (vm) ubpf_destroy(vm); }
+};
+struct ebpf_bp_ctx   { const uint8_t* in; int32_t* out; uint32_t n; int32_t base; };
+struct ebpf_dict_ctx { const uint8_t* in; const int32_t* dict; int32_t* out; uint32_t n; };
+struct ebpf_ree_ctx  { const int32_t* vals; const uint32_t* ends; uint32_t nruns; int32_t* out; };
+struct ebpf_fsst_ctx { const uint8_t* in; uint32_t in_len; const uint64_t* tab; const uint8_t* len; uint8_t* out; };
+#endif
+
+struct Stats { double mean = 0.0, sd = 0.0; };
+
+template <typename Fn>
+static Stats bench_stats(Fn&& fn, double units_for_rate, int trials = 5) {
+    fn(); // warm-up
+    std::vector<double> vals;
+    vals.reserve(trials);
+    for (int r = 0; r < trials; ++r) {
+        auto s = std::chrono::high_resolution_clock::now();
+        fn();
+        asm volatile("" ::: "memory");
+        double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s).count();
+        vals.push_back(units_for_rate / ms / 1000.0); // MT/s or MB/s
+    }
+    double m = std::accumulate(vals.begin(), vals.end(), 0.0) / static_cast<double>(vals.size());
+    double sq = 0.0;
+    for (double v : vals) sq += (v - m) * (v - m);
+    return {m, std::sqrt(sq / static_cast<double>(vals.size()))};
 }
 
-static void run_redteam_suite() {
-    std::cout << "=== VLDBJ Security Red-Team Adversarial Suite ===\n";
-    struct Case { const char* name; bool passed_verifier; bool expected; };
-    std::vector<Case> cases = {
-        {"A1: Signed Bitmask Bypass ([-1,5] & 0xFF vs cap=16)",
-            iv_check_mem(iv_bitmask(SoundInterval::exact(-1, 5), 0xFF), 16), false},
-        {"A2: Safe Bitmask Dictionary ([0,5] & 0xFF vs cap=16)",
-            iv_check_mem(iv_bitmask(SoundInterval::exact(0, 5), 0xFF), 16), true},
-        {"A3: Absorbing +INF Arithmetic Wrap-Around Attempt",
-            iv_check_mem(iv_add(iv_mul(SoundInterval::exact(1LL<<35, 1LL<<35), SoundInterval::exact(1LL<<35, 1LL<<35)),
-                                SoundInterval::exact(-1000, -1000)), 1000000), false},
-        {"A4: Negative Index Underflow ([-4, 100] vs cap=1024)",
-            iv_check_mem(SoundInterval::exact(-4, 100), 1024), false},
-        {"A5: FSST Unaligned 8B Store Missing Tail Slack",
-            iv_check_mem(iv_add(iv_loop_summary(SoundInterval::exact(0,0), SoundInterval::exact(0,100000), SoundInterval::exact(1,8)),
-                                SoundInterval::exact(0, 7)), 800000), false},
-        {"A6: FSST Valid 8B Store With Exact Tail Slack (+8B)",
-            iv_check_mem(iv_add(iv_loop_summary(SoundInterval::exact(0,0), SoundInterval::exact(0,100000), SoundInterval::exact(1,8)),
-                                SoundInterval::exact(0, 7)), 800008), true}
+static void run_redteam_suite(SpnedEngine& eng) {
+    std::cout << "=== COMPSAC Security Red-Team Adversarial Suite (16 Cases via SpnedEngine) ===\n";
+    auto chk = [&](const char* id, const char* desc, bool got, bool exp) {
+        assert(got == exp);
+        std::cout << "  [PASS] " << std::left << std::setw(58) << (std::string(id) + ": " + desc)
+                  << " -> Verifier=" << (got ? "ACCEPT" : "REJECT") << "\n";
     };
-    int ok_cnt = 0;
-    for (const auto& c : cases) {
-        bool match = (c.passed_verifier == c.expected);
-        if (match) ok_cnt++;
-        std::cout << "  [" << (match ? "PASS" : "FAIL") << "] " << std::left << std::setw(54) << c.name
-                  << " -> Verifier=" << (c.passed_verifier ? "ACCEPT" : "REJECT") << "\n";
-        assert(match);
-    }
-    std::cout << "  Result: " << ok_cnt << "/" << cases.size() << " adversarial & boundary cases verified (FAR = 0.00%).\n\n";
+
+    BufferContract c1; c1.buf_capacities = {{"dict", 16}, {"out", 16}};
+    c1.param_intervals["idx"] = SoundInterval::exact(-1, 5);
+    chk("A1", "Signed bitmask bypass ([-1,5] & 0xFF vs cap=16)",
+        eng.compile_or_get("decoder a1(buf dict: i32, buf out: i32, param idx: i32){ s <- idx & 0xFF; out[0] <- dict[s]; }", c1).verified, false);
+
+    c1.param_intervals["idx"] = SoundInterval::exact(0, 5);
+    chk("A2", "Safe positive bitmask ([0,5] & 0xFF vs cap=16)",
+        eng.compile_or_get("decoder a2(buf dict: i32, buf out: i32, param idx: i32){ s <- idx & 0xFF; out[0] <- dict[s]; }", c1).verified, true);
+
+    BufferContract c3; c3.buf_capacities = {{"out", 1000000}};
+    c3.param_intervals["x"] = SoundInterval::exact(40000000000LL, 40000000000LL);
+    chk("A3", "Absorbing +INF mul+sub wrap-around",
+        eng.compile_or_get("decoder a3(buf out: i32, param x: i64){ y <- (x * 40000000000) - 1000; out[y] <- 1; }", c3).verified, false);
+
+    BufferContract c4; c4.buf_capacities = {{"out", 1024}};
+    c4.param_intervals["idx"] = SoundInterval::exact(-4, 100);
+    chk("A4", "Negative index underflow ([-4,100] vs cap=1024)",
+        eng.compile_or_get("decoder a4(buf out: i32, param idx: i32){ out[idx] <- 1; }", c4).verified, false);
+
+    std::string fsst_src = load_dsl_file("dsl/fsst.dsl");
+    BufferContract c5; c5.buf_capacities = {{"in", 100000}, {"sym_tab", 256}, {"sym_len", 256}, {"out", 800000}};
+    c5.param_intervals["in_len"] = SoundInterval::exact(0, 100000);
+    chk("A5", "FSST 8B store missing tail slack (cap=800000)", eng.compile_or_get(fsst_src, c5).verified, false);
+    c5.buf_capacities["out"] = 800008;
+    chk("A6", "FSST 8B store with exact +8B slack (cap=800008)", eng.compile_or_get(fsst_src, c5).verified, true);
+
+    BufferContract c7; c7.buf_capacities = {{"out", 1024}};
+    c7.param_intervals["s"] = SoundInterval::exact(0, 64);
+    chk("A7", "Shift count >= 64 ([0,64]) promotes to top",
+        eng.compile_or_get("decoder a7(buf out: i32, param s: i32){ idx <- 1 << s; out[idx] <- 1; }", c7).verified, false);
+
+    BufferContract c8; c8.buf_capacities = {{"out", 1024}};
+    c8.param_intervals["x"] = SoundInterval::exact(-1, 5);
+    chk("A8", "Negative logical right shift ([-1,5] >>> 1)",
+        eng.compile_or_get("decoder a8(buf out: i32, param x: i32){ idx <- x >>> 1; out[idx] <- 1; }", c8).verified, false);
+
+    BufferContract c9; c9.buf_capacities = {{"out", 1024}};
+    c9.param_intervals["n"] = SoundInterval::exact(0, 10);
+    chk("A9", "Non-affine multiplicative loop (x <- x * 2)",
+        eng.compile_or_get("decoder a9(buf out: i32, param n: i64){ x <- 1; for i in [0, n) do { out[x] <- 1; x <- x * 2; } }", c9).verified, false);
+
+    BufferContract c10; c10.buf_capacities = {{"in", 1000}, {"out", 2000}};
+    c10.param_intervals["in_len"] = SoundInterval::exact(0, 1000);
+    chk("A10", "Unguarded escape read in[i+1] without branch guard",
+        eng.compile_or_get("decoder a10(buf in: u8, param in_len: i64, buf out: u8){ o <- 0; for i in [0, in_len) do { esc <- in[i + 1]; out[o] <- esc; o <- o + 1; } }", c10).verified, false);
+
+    std::string ree_src = load_dsl_file("dsl/ree.dsl");
+    BufferContract c11; c11.buf_capacities = {{"vals", 100}, {"ends", 100}, {"out", 4096}};
+    c11.param_intervals["nruns"] = SoundInterval::exact(0, 100);
+    c11.chunk_headers_validated = false;
+    chk("A11", "REE without validated chunk-header precondition", eng.compile_or_get(ree_src, c11).verified, false);
+
+    BufferContract c12; c12.buf_capacities = {{"out", 1024}};
+    c12.param_intervals["x"] = SoundInterval::exact(1LL << 30, 1LL << 30);
+    chk("A12", "Left-shift absorbing overflow + sub back-fold",
+        eng.compile_or_get("decoder a12(buf out: i32, param x: i64){ y <- (x << 40) - x; out[y] <- 1; }", c12).verified, false);
+
+    BufferContract c13; c13.buf_capacities = {{"out", 200}};
+    c13.param_intervals["n"] = SoundInterval::exact(0, 100);
+    chk("A13", "Coupled quadratic loop recurrence (y <- y+x; x <- x+1)",
+        eng.compile_or_get("decoder a13(buf out: i32, param n: i64){ x <- 0; y <- 0; for i in [0, n) do { y <- y + x; x <- x + 1; out[y] <- 1; } }", c13).verified, false);
+
+    BufferContract c14; c14.buf_capacities = {{"out", 20}};
+    c14.param_intervals["n"] = SoundInterval::exact(0, 100);
+    chk("A14", "Aliased reset loop recurrence (t <- x; x <- t+5)",
+        eng.compile_or_get("decoder a14(buf out: i32, param n: i64){ x <- 0; for i in [0, n) do { t <- x; x <- t + 5; out[x] <- 1; } }", c14).verified, false);
+
+    BufferContract c15; c15.buf_capacities = {{"out", 16}};
+    c15.param_intervals["c"] = SoundInterval::exact(0, 20);
+    chk("A15", "One-sided branch-local variable escape (if c then x<-0)",
+        eng.compile_or_get("decoder a15(buf out: i32, param c: i64){ if c < 10 then { x <- 0; } out[x] <- 42; }", c15).verified, false);
+
+    BufferContract c16; c16.buf_capacities = {{"in", 16}, {"out", 16}};
+    c16.param_intervals["n"] = SoundInterval::exact(0, 16);
+    chk("A16", "Nested loop mutating outer induction var (i <- i - 1)",
+        eng.compile_or_get("decoder a16(buf in: u8, buf out: i32, param n: i64){ for i in [0, n) do { for j in [0, 2) do { i <- i - 1; } out[i] <- in[i]; } }", c16).verified, false);
+
+    std::cout << "  Result: 16/16 adversarial & boundary cases verified (FAR = 0.00%).\n\n";
 }
 
 int main() {
-    run_redteam_suite();
+    pin_cpu0();
+    SpnedEngine eng;
+    run_redteam_suite(eng);
 
     const size_t N = 10000000;
-    const int TRIALS = 5;
     std::vector<uint8_t> in_u8(N);
-    for (size_t i = 0; i < N; ++i) in_u8[i] = (uint8_t)((i * 2654435761u) >> 24);
+    for (size_t i = 0; i < N; ++i) in_u8[i] = static_cast<uint8_t>((i * 2654435761u) >> 24);
     std::vector<int32_t> dict(256);
     for (int i = 0; i < 256; ++i) dict[i] = (i * 7919) ^ 0x5A5A;
     std::vector<int32_t> out_ref(N), out_cur(N);
@@ -306,8 +271,8 @@ int main() {
     std::vector<uint32_t> rends;
     for (uint32_t cur = 0; cur < N; ) {
         uint32_t len = 1 + (cur % 31);
-        cur = std::min((uint32_t)N, cur + len);
-        rvals.push_back((int32_t)(cur * 17));
+        cur = std::min(static_cast<uint32_t>(N), cur + len);
+        rvals.push_back(static_cast<int32_t>(cur * 17));
         rends.push_back(cur);
     }
 
@@ -315,163 +280,292 @@ int main() {
     std::vector<uint64_t> sym_tab(256);
     std::vector<uint8_t> sym_len(256);
     for (int i = 0; i < 255; ++i) {
-        sym_tab[i] = 0x4142434445464748ULL ^ (uint64_t)i;
-        sym_len[i] = (uint8_t)(1 + (i % 8));
+        sym_tab[i] = 0x4142434445464748ULL ^ static_cast<uint64_t>(i);
+        sym_len[i] = static_cast<uint8_t>(1 + (i % 8));
     }
+    sym_len[255] = 1;
+    assert(validate_ree_header(rends.data(), rends.size(), N));
+    assert(validate_fsst_header(sym_len.data(), 255));
     std::vector<uint8_t> fsst_ref(8 * FSST_IN + 16, 0), fsst_cur(8 * FSST_IN + 16, 0);
 
-    ColumnarJIT jit;
-    auto j_bp   = (void(*)(const uint8_t*, int32_t*, size_t, int32_t))jit.emit_for_bitpack_avx2();
-    auto j_dict = (void(*)(const uint8_t*, const int32_t*, int32_t*, size_t))jit.emit_dict_avx2();
-    auto j_dict_hwg = (void(*)(const uint8_t*, const int32_t*, int32_t*, size_t))jit.emit_dict_hwgather();
-    auto j_ree  = (void(*)(const int32_t*, const uint32_t*, size_t, int32_t*))jit.emit_ree_avx2();
-    auto j_fsst = (size_t(*)(const uint8_t*, size_t, const uint64_t*, const uint8_t*, uint8_t*))jit.emit_fsst_native();
+    // Compile all real decoders via SpnedEngine (.dsl -> IR -> Verifier -> X64Asm -> W^X)
+    BufferContract c_bp; c_bp.buf_capacities = {{"in", N}, {"out", N}};
+    c_bp.param_intervals = {{"n", SoundInterval::exact(0, N)}, {"base", SoundInterval::exact(1000000, 1000000)}};
+    auto r_bp_avx = eng.compile_or_get(load_dsl_file("dsl/for_bp8.dsl"), c_bp, SimdPolicy::AUTO_AVX2);
+    auto r_bp_sca = eng.compile_or_get(load_dsl_file("dsl/for_bp8.dsl"), c_bp, SimdPolicy::FORCE_SCALAR);
 
+    BufferContract c_dict; c_dict.buf_capacities = {{"in", N}, {"dict", 256}, {"out", N}};
+    c_dict.param_intervals = {{"n", SoundInterval::exact(0, N)}};
+    auto r_dict_swg = eng.compile_or_get(load_dsl_file("dsl/dict_u8.dsl"), c_dict, SimdPolicy::AUTO_AVX2, GatherPolicy::FORCE_SW_GATHER);
+    auto r_dict_hwg = eng.compile_or_get(load_dsl_file("dsl/dict_u8.dsl"), c_dict, SimdPolicy::AUTO_AVX2, GatherPolicy::FORCE_HW_GATHER);
+    auto r_dict_sca = eng.compile_or_get(load_dsl_file("dsl/dict_u8.dsl"), c_dict, SimdPolicy::FORCE_SCALAR);
+
+    BufferContract c_ree; c_ree.buf_capacities = {{"vals", rvals.size()}, {"ends", rends.size()}, {"out", N}};
+    c_ree.param_intervals = {{"nruns", SoundInterval::exact(0, rvals.size())}};
+    auto r_ree_avx = eng.compile_or_get(load_dsl_file("dsl/ree.dsl"), c_ree, SimdPolicy::AUTO_AVX2);
+    auto r_ree_sca = eng.compile_or_get(load_dsl_file("dsl/ree.dsl"), c_ree, SimdPolicy::FORCE_SCALAR);
+
+    BufferContract c_fsst; c_fsst.buf_capacities = {{"in", FSST_IN}, {"sym_tab", 256}, {"sym_len", 256}, {"out", 8 * FSST_IN + 16}};
+    c_fsst.param_intervals = {{"in_len", SoundInterval::exact(0, FSST_IN)}};
+    auto r_fsst = eng.compile_or_get(load_dsl_file("dsl/fsst.dsl"), c_fsst);
+
+    assert(r_bp_avx.verified && r_bp_sca.verified && r_dict_swg.verified && r_dict_hwg.verified &&
+           r_dict_sca.verified && r_ree_avx.verified && r_ree_sca.verified && r_fsst.verified);
+
+    auto j_bp_avx   = reinterpret_cast<void(*)(const uint8_t*, int32_t*, size_t, int32_t)>(r_bp_avx.fn_ptr);
+    auto j_bp_sca   = reinterpret_cast<void(*)(const uint8_t*, int32_t*, size_t, int32_t)>(r_bp_sca.fn_ptr);
+    auto j_dict_swg = reinterpret_cast<void(*)(const uint8_t*, const int32_t*, int32_t*, size_t)>(r_dict_swg.fn_ptr);
+    auto j_dict_hwg = reinterpret_cast<void(*)(const uint8_t*, const int32_t*, int32_t*, size_t)>(r_dict_hwg.fn_ptr);
+    auto j_dict_sca = reinterpret_cast<void(*)(const uint8_t*, const int32_t*, int32_t*, size_t)>(r_dict_sca.fn_ptr);
+    auto j_ree_avx  = reinterpret_cast<void(*)(const int32_t*, const uint32_t*, size_t, int32_t*)>(r_ree_avx.fn_ptr);
+    auto j_ree_sca  = reinterpret_cast<void(*)(const int32_t*, const uint32_t*, size_t, int32_t*)>(r_ree_sca.fn_ptr);
+    auto j_fsst     = reinterpret_cast<size_t(*)(const uint8_t*, size_t, const uint64_t*, const uint8_t*, uint8_t*)>(r_fsst.fn_ptr);
+
+    // Bit-exact verification across all SPNED variants
     native_for_bp(in_u8.data(), out_ref.data(), N, 1000000);
-    j_bp(in_u8.data(), out_cur.data(), N, 1000000);
-    assert(out_ref == out_cur);
+    j_bp_avx(in_u8.data(), out_cur.data(), N, 1000000); assert(out_ref == out_cur);
+    j_bp_sca(in_u8.data(), out_cur.data(), N, 1000000); assert(out_ref == out_cur);
 
-    native_dict_avx2(in_u8.data(), dict.data(), out_ref.data(), N);
-    j_dict(in_u8.data(), dict.data(), out_cur.data(), N);
-    assert(out_ref == out_cur);
+    native_dict_gcc(in_u8.data(), dict.data(), out_ref.data(), N);
+    j_dict_swg(in_u8.data(), dict.data(), out_cur.data(), N); assert(out_ref == out_cur);
+    j_dict_hwg(in_u8.data(), dict.data(), out_cur.data(), N); assert(out_ref == out_cur);
+    j_dict_sca(in_u8.data(), dict.data(), out_cur.data(), N); assert(out_ref == out_cur);
 
     native_ree(rvals.data(), rends.data(), rvals.size(), out_ref.data());
-    j_ree(rvals.data(), rends.data(), rvals.size(), out_cur.data());
-    assert(out_ref == out_cur);
+    j_ree_avx(rvals.data(), rends.data(), rvals.size(), out_cur.data()); assert(out_ref == out_cur);
+    j_ree_sca(rvals.data(), rends.data(), rvals.size(), out_cur.data()); assert(out_ref == out_cur);
 
     size_t fsst_len = native_fsst(in_u8.data(), FSST_IN, sym_tab.data(), sym_len.data(), fsst_ref.data());
     size_t jit_flen = j_fsst(in_u8.data(), FSST_IN, sym_tab.data(), sym_len.data(), fsst_cur.data());
     assert(fsst_len == jit_flen && std::memcmp(fsst_ref.data(), fsst_cur.data(), fsst_len) == 0);
 
+    bool has_w_sca = false, has_w_simd = false;
+#ifdef HAS_WASMTIME
     WasmRunner w_sca, w_simd;
-    bool has_w_sca  = w_sca.init("decoders_scalar.wasm");
-    bool has_w_simd = w_simd.init("decoders_simd128.wasm");
-
-    auto bench = [&](auto fn, double units) {
-        fn();
-        std::vector<double> vals;
-        for (int r = 0; r < TRIALS; ++r) {
-            auto s = std::chrono::high_resolution_clock::now();
-            fn();
-            asm volatile("" ::: "memory");
-            double ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - s).count();
-            vals.push_back(units / ms / 1000.0);
-        }
-        return mean_vec(vals);
-    };
-
-    std::cout << "=== VLDBJ Real Columnar Decoders Benchmark (5 Trials, Bit-Exact Verified) ===\n";
-    std::cout << std::left << std::setw(22) << "Decoder"
-              << std::setw(14) << "Native-AVX2"
-              << std::setw(14) << "SPNED-JIT"
-              << std::setw(17) << "Wasm-SIMD(Full)"
-              << std::setw(18) << "AnyBlox(NoCpOut)"
-              << "Wasm-Scalar(Full)\n";
-    std::cout << "----------------------------------------------------------------------------------------------------\n";
-
-    auto print_row = [&](const char* name, double nat, double sp, double ws_full, double ws_ab, double wsc) {
-        std::cout << std::left << std::setw(22) << name
-                  << std::fixed << std::setprecision(1)
-                  << std::setw(14) << nat
-                  << std::setw(14) << sp
-                  << std::setw(17) << ws_full
-                  << std::setw(18) << ws_ab
-                  << wsc << "\n";
-    };
-
+    has_w_sca  = w_sca.init("decoders_scalar.wasm");
+    has_w_simd = w_simd.init("decoders_simd128.wasm");
     const uint32_t OFF_IN  = 1u << 20;
     const uint32_t OFF_AUX = OFF_IN  + 16u * 1024u * 1024u;
     const uint32_t OFF_OUT = OFF_AUX + 16u * 1024u * 1024u;
+#endif
 
+    bool has_ubpf = false;
+#ifdef HAS_UBPF
+    UbpfKernel ub_bp, ub_dict, ub_ree, ub_fsst;
+    has_ubpf = ub_bp.init("ebpf_bp.bin") && ub_dict.init("ebpf_dict.bin") &&
+               ub_ree.init("ebpf_ree.bin") && ub_fsst.init("ebpf_fsst.bin");
+#endif
+    (void)has_w_sca; (void)has_w_simd; (void)has_ubpf;
+
+    std::cout << "=== Real Columnar Decoders Benchmark (5 Trials, CPU-0 Pinned, Bit-Exact Verified) ===\n";
+    std::cout << std::left << std::setw(22) << "Decoder"
+              << std::setw(18) << "Native-O3"
+              << std::setw(18) << "SPNED-JIT"
+              << std::setw(18) << "SPNED-Scalar"
+              << std::setw(18) << "AnyBlox(NoCpOut)"
+              << std::setw(18) << "WasmSIMD(Full)"
+              << std::setw(18) << "WasmSca(Full)"
+              << std::setw(16) << "uBPF-JIT"
+              << "SPNED Out GB/s\n";
+    std::cout << "--------------------------------------------------------------------------------------------------------------------------------------------------\n";
+
+    auto fmt_stat = [](Stats s) {
+        std::ostringstream oss;
+        oss << std::fixed << std::setprecision(1) << s.mean << "+/-" << s.sd;
+        return oss.str();
+    };
+    auto print_row = [&](const char* name, Stats nat, Stats sp, Stats spsca, Stats ab, Stats wfull, Stats wsca, Stats ub, double sp_gbs) {
+        std::cout << std::left << std::setw(22) << name
+                  << std::setw(18) << fmt_stat(nat)
+                  << std::setw(18) << fmt_stat(sp)
+                  << std::setw(18) << fmt_stat(spsca)
+                  << std::setw(18) << fmt_stat(ab)
+                  << std::setw(18) << fmt_stat(wfull)
+                  << std::setw(18) << fmt_stat(wsca)
+                  << std::setw(16) << fmt_stat(ub)
+                  << std::fixed << std::setprecision(2) << sp_gbs << " GB/s\n";
+    };
+
+    // 1. FOR + 8-bit BitPack
     {
-        double nat = bench([&]() { native_for_bp(in_u8.data(), out_cur.data(), N, 1000000); }, (double)N);
-        double sp  = bench([&]() { j_bp(in_u8.data(), out_cur.data(), N, 1000000); }, (double)N);
-        auto run_w = [&](WasmRunner& w, bool copy_out) {
+        Stats nat   = bench_stats([&]() { native_for_bp(in_u8.data(), out_cur.data(), N, 1000000); }, static_cast<double>(N));
+        Stats sp    = bench_stats([&]() { j_bp_avx(in_u8.data(), out_cur.data(), N, 1000000); }, static_cast<double>(N));
+        Stats spsca = bench_stats([&]() { j_bp_sca(in_u8.data(), out_cur.data(), N, 1000000); }, static_cast<double>(N));
+        Stats ab{}, wf{}, ws{}, ub{};
+#ifdef HAS_WASMTIME
+        auto run_w_bp = [&](WasmRunner& wr, bool copy_out) {
             wasmtime_val_t args[4] = {
-                {WASMTIME_I32, {(int32_t)OFF_IN}}, {WASMTIME_I32, {(int32_t)OFF_OUT}},
-                {WASMTIME_I32, {(int32_t)N}},      {WASMTIME_I32, {1000000}}
+                {WASMTIME_I32, {static_cast<int32_t>(OFF_IN)}}, {WASMTIME_I32, {static_cast<int32_t>(OFF_OUT)}},
+                {WASMTIME_I32, {static_cast<int32_t>(N)}},      {WASMTIME_I32, {1000000}}
             };
-            return bench([&]() {
-                std::memcpy(w.mem + OFF_IN, in_u8.data(), N);
-                wasmtime_func_call(w.ctx, &w.f_bp, args, 4, nullptr, 0, nullptr);
-                if (copy_out) std::memcpy(out_cur.data(), w.mem + OFF_OUT, N * 4);
-            }, (double)N);
+            return bench_stats([&]() {
+                std::memcpy(wr.mem + OFF_IN, in_u8.data(), N);
+                wasmtime_func_call(wr.ctx, &wr.f_bp, args, 4, nullptr, 0, nullptr);
+                if (copy_out) std::memcpy(out_cur.data(), wr.mem + OFF_OUT, N * 4);
+            }, static_cast<double>(N));
         };
-        print_row("FOR+BitPack (MT/s)", nat, sp,
-                  has_w_simd ? run_w(w_simd, true)  : 0.0,
-                  has_w_simd ? run_w(w_simd, false) : 0.0,
-                  has_w_sca  ? run_w(w_sca,  true)  : 0.0);
+        if (has_w_simd) { ab = run_w_bp(w_simd, false); wf = run_w_bp(w_simd, true); }
+        if (has_w_sca)  { ws = run_w_bp(w_sca,  true); }
+#endif
+#ifdef HAS_UBPF
+        if (has_ubpf) {
+            ub = bench_stats([&]() {
+                for (size_t off = 0; off < N; off += 4096) {
+                    uint32_t ln = static_cast<uint32_t>(std::min<size_t>(4096, N - off));
+                    ebpf_bp_ctx ctx{in_u8.data() + off, out_cur.data() + off, ln, 1000000};
+                    ub_bp.fn(&ctx, sizeof(ctx));
+                }
+            }, static_cast<double>(N));
+        }
+#endif
+        print_row("FOR+BitPack (MT/s)", nat, sp, spsca, ab, wf, ws, ub, sp.mean * 4.0 / 1000.0);
     }
 
+    // 2. Dictionary (HW Gather ablation + SW Gather default)
     {
-        double nat_hwg = bench([&]() { native_dict_avx2(in_u8.data(), dict.data(), out_cur.data(), N); }, (double)N);
-        double sp_hwg  = bench([&]() { j_dict_hwg(in_u8.data(), dict.data(), out_cur.data(), N); }, (double)N);
-        double nat     = bench([&]() { native_dict_gcc(in_u8.data(), dict.data(), out_cur.data(), N); }, (double)N);
-        double sp      = bench([&]() { j_dict(in_u8.data(), dict.data(), out_cur.data(), N); }, (double)N);
-        auto run_w = [&](WasmRunner& w, bool copy_out) {
-            std::memcpy(w.mem + OFF_AUX, dict.data(), 256 * 4);
+        Stats nat_hwg{}, sp_hwg{};
+        nat_hwg = bench_stats([&]() { native_dict_hwgather(in_u8.data(), dict.data(), out_cur.data(), N); }, static_cast<double>(N));
+        sp_hwg  = bench_stats([&]() { j_dict_hwg(in_u8.data(), dict.data(), out_cur.data(), N); }, static_cast<double>(N));
+        Stats nat   = bench_stats([&]() { native_dict_gcc(in_u8.data(), dict.data(), out_cur.data(), N); }, static_cast<double>(N));
+        Stats sp    = bench_stats([&]() { j_dict_swg(in_u8.data(), dict.data(), out_cur.data(), N); }, static_cast<double>(N));
+        Stats spsca = bench_stats([&]() { j_dict_sca(in_u8.data(), dict.data(), out_cur.data(), N); }, static_cast<double>(N));
+        Stats ab{}, wf{}, ws{}, ub{};
+#ifdef HAS_WASMTIME
+        auto run_w_dict = [&](WasmRunner& wr, bool copy_out) {
+            std::memcpy(wr.mem + OFF_AUX, dict.data(), 256 * 4);
             wasmtime_val_t args[4] = {
-                {WASMTIME_I32, {(int32_t)OFF_IN}},  {WASMTIME_I32, {(int32_t)OFF_AUX}},
-                {WASMTIME_I32, {(int32_t)OFF_OUT}}, {WASMTIME_I32, {(int32_t)N}}
+                {WASMTIME_I32, {static_cast<int32_t>(OFF_IN)}},  {WASMTIME_I32, {static_cast<int32_t>(OFF_AUX)}},
+                {WASMTIME_I32, {static_cast<int32_t>(OFF_OUT)}}, {WASMTIME_I32, {static_cast<int32_t>(N)}}
             };
-            return bench([&]() {
-                std::memcpy(w.mem + OFF_IN, in_u8.data(), N);
-                wasmtime_func_call(w.ctx, &w.f_dict, args, 4, nullptr, 0, nullptr);
-                if (copy_out) std::memcpy(out_cur.data(), w.mem + OFF_OUT, N * 4);
-            }, (double)N);
+            return bench_stats([&]() {
+                std::memcpy(wr.mem + OFF_IN, in_u8.data(), N);
+                wasmtime_func_call(wr.ctx, &wr.f_dict, args, 4, nullptr, 0, nullptr);
+                if (copy_out) std::memcpy(out_cur.data(), wr.mem + OFF_OUT, N * 4);
+            }, static_cast<double>(N));
         };
-        print_row("Dict-HWGather (GDS)", nat_hwg, sp_hwg, 0.0, 0.0, 0.0);
-        print_row("Dict-SWGather (MT/s)", nat, sp,
-                  has_w_simd ? run_w(w_simd, true)  : 0.0,
-                  has_w_simd ? run_w(w_simd, false) : 0.0,
-                  has_w_sca  ? run_w(w_sca,  true)  : 0.0);
+        if (has_w_simd) { ab = run_w_dict(w_simd, false); wf = run_w_dict(w_simd, true); }
+        if (has_w_sca)  { ws = run_w_dict(w_sca,  true); }
+#endif
+#ifdef HAS_UBPF
+        if (has_ubpf) {
+            ub = bench_stats([&]() {
+                for (size_t off = 0; off < N; off += 4096) {
+                    uint32_t ln = static_cast<uint32_t>(std::min<size_t>(4096, N - off));
+                    ebpf_dict_ctx ctx{in_u8.data() + off, dict.data(), out_cur.data() + off, ln};
+                    ub_dict.fn(&ctx, sizeof(ctx));
+                }
+            }, static_cast<double>(N));
+        }
+#endif
+        print_row("Dict-HWGather (MT/s)", nat_hwg, sp_hwg, {}, {}, {}, {}, {}, sp_hwg.mean * 4.0 / 1000.0);
+        print_row("Dict-SWGather (MT/s)", nat, sp, spsca, ab, wf, ws, ub, sp.mean * 4.0 / 1000.0);
     }
 
+    // 3. REE Expansion
     {
-        double nat = bench([&]() { native_ree(rvals.data(), rends.data(), rvals.size(), out_cur.data()); }, (double)N);
-        double sp  = bench([&]() { j_ree(rvals.data(), rends.data(), rvals.size(), out_cur.data()); }, (double)N);
-        auto run_w = [&](WasmRunner& w, bool copy_out) {
+        Stats nat   = bench_stats([&]() { native_ree(rvals.data(), rends.data(), rvals.size(), out_cur.data()); }, static_cast<double>(N));
+        Stats sp    = bench_stats([&]() { j_ree_avx(rvals.data(), rends.data(), rvals.size(), out_cur.data()); }, static_cast<double>(N));
+        Stats spsca = bench_stats([&]() { j_ree_sca(rvals.data(), rends.data(), rvals.size(), out_cur.data()); }, static_cast<double>(N));
+        Stats ab{}, wf{}, ws{}, ub{};
+#ifdef HAS_WASMTIME
+        auto run_w_ree = [&](WasmRunner& wr, bool copy_out) {
             wasmtime_val_t args[4] = {
-                {WASMTIME_I32, {(int32_t)OFF_IN}},  {WASMTIME_I32, {(int32_t)OFF_AUX}},
-                {WASMTIME_I32, {(int32_t)rvals.size()}}, {WASMTIME_I32, {(int32_t)OFF_OUT}}
+                {WASMTIME_I32, {static_cast<int32_t>(OFF_IN)}},  {WASMTIME_I32, {static_cast<int32_t>(OFF_AUX)}},
+                {WASMTIME_I32, {static_cast<int32_t>(rvals.size())}}, {WASMTIME_I32, {static_cast<int32_t>(OFF_OUT)}}
             };
-            return bench([&]() {
-                std::memcpy(w.mem + OFF_IN,  rvals.data(), rvals.size() * 4);
-                std::memcpy(w.mem + OFF_AUX, rends.data(), rends.size() * 4);
-                wasmtime_func_call(w.ctx, &w.f_ree, args, 4, nullptr, 0, nullptr);
-                if (copy_out) std::memcpy(out_cur.data(), w.mem + OFF_OUT, N * 4);
-            }, (double)N);
+            return bench_stats([&]() {
+                std::memcpy(wr.mem + OFF_IN,  rvals.data(), rvals.size() * 4);
+                std::memcpy(wr.mem + OFF_AUX, rends.data(), rends.size() * 4);
+                wasmtime_func_call(wr.ctx, &wr.f_ree, args, 4, nullptr, 0, nullptr);
+                if (copy_out) std::memcpy(out_cur.data(), wr.mem + OFF_OUT, N * 4);
+            }, static_cast<double>(N));
         };
-        print_row("REE Expand (MT/s)", nat, sp,
-                  has_w_simd ? run_w(w_simd, true)  : 0.0,
-                  has_w_simd ? run_w(w_simd, false) : 0.0,
-                  has_w_sca  ? run_w(w_sca,  true)  : 0.0);
+        if (has_w_simd) { ab = run_w_ree(w_simd, false); wf = run_w_ree(w_simd, true); }
+        if (has_w_sca)  { ws = run_w_ree(w_sca,  true); }
+#endif
+#ifdef HAS_UBPF
+        if (has_ubpf) {
+            struct EbpfReeCtx {
+                const int32_t* vals;
+                const uint32_t* ends;
+                uint32_t nruns;
+                int32_t* out;
+            };
+            struct ReeChunk {
+                std::vector<int32_t> vals;
+                std::vector<uint32_t> ends;
+                size_t out_off;
+            };
+            std::vector<ReeChunk> chunks;
+            for (size_t idx = 0; idx < rvals.size(); ) {
+                uint32_t base = (idx == 0) ? 0u : rends[idx - 1];
+                ReeChunk ch;
+                ch.out_off = base;
+                while (idx < rvals.size() && ch.vals.size() < 255 && (rends[idx] - base) <= 4096u) {
+                    ch.vals.push_back(rvals[idx]);
+                    ch.ends.push_back(rends[idx] - base);
+                    ++idx;
+                }
+                chunks.push_back(std::move(ch));
+            }
+            native_ree(rvals.data(), rends.data(), rvals.size(), out_ref.data());
+            std::fill(out_cur.begin(), out_cur.end(), 0);
+            for (const auto& ch : chunks) {
+                EbpfReeCtx ctx{ch.vals.data(), ch.ends.data(), static_cast<uint32_t>(ch.vals.size()), out_cur.data() + ch.out_off};
+                ub_ree.fn(&ctx, sizeof(ctx));
+            }
+            assert(out_ref == out_cur);
+            ub = bench_stats([&]() {
+                for (const auto& ch : chunks) {
+                    EbpfReeCtx ctx{ch.vals.data(), ch.ends.data(), static_cast<uint32_t>(ch.vals.size()), out_cur.data() + ch.out_off};
+                    ub_ree.fn(&ctx, sizeof(ctx));
+                }
+            }, static_cast<double>(N));
+        }
+#endif
+        print_row("REE Expand (MT/s)", nat, sp, spsca, ab, wf, ws, ub, sp.mean * 4.0 / 1000.0);
     }
 
+    // 4. FSST String Expansion
     {
-        double nat = bench([&]() { native_fsst(in_u8.data(), FSST_IN, sym_tab.data(), sym_len.data(), fsst_cur.data()); }, (double)fsst_len);
-        double sp  = bench([&]() { j_fsst(in_u8.data(), FSST_IN, sym_tab.data(), sym_len.data(), fsst_cur.data()); }, (double)fsst_len);
-        auto run_w = [&](WasmRunner& w, bool copy_out) {
-            const uint32_t OFF_SYMLEN = OFF_AUX + 4096;
-            std::memcpy(w.mem + OFF_AUX,    sym_tab.data(), 256 * 8);
-            std::memcpy(w.mem + OFF_SYMLEN, sym_len.data(), 256);
+        Stats nat = bench_stats([&]() { native_fsst(in_u8.data(), FSST_IN, sym_tab.data(), sym_len.data(), fsst_cur.data()); }, static_cast<double>(fsst_len));
+        Stats sp  = bench_stats([&]() { j_fsst(in_u8.data(), FSST_IN, sym_tab.data(), sym_len.data(), fsst_cur.data()); }, static_cast<double>(fsst_len));
+        Stats ab{}, wf{}, ws{}, ub{};
+#ifdef HAS_WASMTIME
+        const uint32_t OFF_SYMLEN = OFF_AUX + 4096;
+        auto run_w_fsst = [&](WasmRunner& wr, bool copy_out) {
+            std::memcpy(wr.mem + OFF_AUX,    sym_tab.data(), 256 * 8);
+            std::memcpy(wr.mem + OFF_SYMLEN, sym_len.data(), 256);
             wasmtime_val_t args[5] = {
-                {WASMTIME_I32, {(int32_t)OFF_IN}},     {WASMTIME_I32, {(int32_t)FSST_IN}},
-                {WASMTIME_I32, {(int32_t)OFF_AUX}},    {WASMTIME_I32, {(int32_t)OFF_SYMLEN}},
-                {WASMTIME_I32, {(int32_t)OFF_OUT}}
+                {WASMTIME_I32, {static_cast<int32_t>(OFF_IN)}},     {WASMTIME_I32, {static_cast<int32_t>(FSST_IN)}},
+                {WASMTIME_I32, {static_cast<int32_t>(OFF_AUX)}},    {WASMTIME_I32, {static_cast<int32_t>(OFF_SYMLEN)}},
+                {WASMTIME_I32, {static_cast<int32_t>(OFF_OUT)}}
             };
             wasmtime_val_t res[1];
-            return bench([&]() {
-                std::memcpy(w.mem + OFF_IN, in_u8.data(), FSST_IN);
-                wasmtime_func_call(w.ctx, &w.f_fsst, args, 5, res, 1, nullptr);
-                if (copy_out) std::memcpy(fsst_cur.data(), w.mem + OFF_OUT, fsst_len);
-            }, (double)fsst_len);
+            return bench_stats([&]() {
+                std::memcpy(wr.mem + OFF_IN, in_u8.data(), FSST_IN);
+                wasmtime_func_call(wr.ctx, &wr.f_fsst, args, 5, res, 1, nullptr);
+                if (copy_out) std::memcpy(fsst_cur.data(), wr.mem + OFF_OUT, fsst_len);
+            }, static_cast<double>(fsst_len));
         };
-        print_row("FSST String (MB/s)", nat, sp,
-                  has_w_simd ? run_w(w_simd, true)  : 0.0,
-                  has_w_simd ? run_w(w_simd, false) : 0.0,
-                  has_w_sca  ? run_w(w_sca,  true)  : 0.0);
+        if (has_w_simd) { ab = run_w_fsst(w_simd, false); wf = run_w_fsst(w_simd, true); }
+        if (has_w_sca)  { ws = run_w_fsst(w_sca,  true); }
+#endif
+#ifdef HAS_UBPF
+        if (has_ubpf) {
+            ub = bench_stats([&]() {
+                size_t out_off = 0;
+                for (size_t off = 0; off < FSST_IN; off += 4096) {
+                    uint32_t ln = static_cast<uint32_t>(std::min<size_t>(4096, FSST_IN - off));
+                    ebpf_fsst_ctx ctx{in_u8.data() + off, ln, sym_tab.data(), sym_len.data(), fsst_cur.data() + out_off};
+                    out_off += ub_fsst.fn(&ctx, sizeof(ctx));
+                }
+            }, static_cast<double>(fsst_len));
+        }
+#endif
+        print_row("FSST String (MB/s)", nat, sp, sp, ab, wf, ws, ub, sp.mean / 1000.0);
     }
-    std::cout << "----------------------------------------------------------------------------------------------------\n";
+
+    std::cout << "----------------------------------------------------------------------------------------------------------------------------------\n";
     return 0;
 }
